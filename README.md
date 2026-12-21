@@ -124,6 +124,7 @@ All numbers are from single lab runs, not statistics: treat them as orders of ma
 
 | Date | Client | Result | What changed / what limits it |
 |---|---|---|---|
+| 2026-12-21 | same desktop after reset (fresh Wine prefix, kernel 7.2.15) | **39.3 FPS average** warm cache (min 25.8, max 57.2); 31.2 on the first run with a cold shader cache | single run each, setup changed, so not yet attributed to any code change; scan counter: the command batch is never empty before a query (0 of 63 816), skipping the scan is pointless; [`docs/measurements/2026-12-21-reinstall`](docs/measurements/2026-12-21-reinstall/README.md) |
 | 2026-11-22 | same desktop | **31.5-32.3 FPS average**, max ~50 (min ~19-20) | no regression after the sparse-memory and descriptor changes; a trial of speculative image-descriptor fetching gave 31.55 / 31.90 / 31.86 FPS (on / off / on): noise, not adopted |
 | 2026-11-21 (very late night) | same desktop | **32.0 FPS average**, max 52 (min ~19.3) | the server held its replies until the whole queue of ready requests was drained, so a short query waited behind blocking waits; every reply now leaves immediately (found by timing each phase of a call, not by guessing) |
 | 2026-11-21 (late night) | same desktop | **29.4 FPS average**, max 55 (min ~17.2) | on links of 2 Gb/s and faster the memory-write codec is now LZ4 (unpacked by the server's reader thread instead of its executing thread); slower links keep zstd, chosen from the interface speed |

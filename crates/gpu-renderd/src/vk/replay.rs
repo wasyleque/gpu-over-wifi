@@ -35,6 +35,7 @@ type Thunk = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, f64, f64, f64, f
 ///
 /// # Safety
 /// `f` musi być wskaźnikiem na funkcję o zgodnej liczbie i rodzajach parametrów, a wskaźniki w `ints` poprawne.
+#[inline(never)]
 pub unsafe fn call_thunk(f: *const c_void, ints: &[u64], floats: &[f64]) -> Option<u64> {
     if ints.len() > MAX_INTS || floats.len() > MAX_FLOATS {
         return None;
@@ -43,7 +44,8 @@ pub unsafe fn call_thunk(f: *const c_void, ints: &[u64], floats: &[f64]) -> Opti
     i[..ints.len()].copy_from_slice(ints);
     let mut x = [0f64; MAX_FLOATS];
     x[..floats.len()].copy_from_slice(floats);
-    let t: Thunk = std::mem::transmute::<*const c_void, Thunk>(f);
+    // `black_box`: kompilator nie może założyć, co jest pod wskaźnikiem (nowy LLVM przy znanej funkcji o innej sygnaturze gubił argumenty stosowe).
+    let t: Thunk = std::mem::transmute::<*const c_void, Thunk>(std::hint::black_box(f));
     Some(t(i[0], i[1], i[2], i[3], i[4], i[5], x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], i[6], i[7], i[8], i[9], i[10], i[11], i[12], i[13]))
 }
 

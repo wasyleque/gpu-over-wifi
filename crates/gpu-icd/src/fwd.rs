@@ -2309,6 +2309,7 @@ fn periodic_stats(stats: &Stats) {
             let qn = FETCH_Q_N.load(Relaxed).max(1);
             eprintln!("[gpu-icd] kolejka nadawcza przed odczytem leniwym: średnio {} KB w {:.1} partiach ({} odczytów)", FETCH_Q_BYTES.load(Relaxed) / qn / 1024, FETCH_Q_ITEMS.load(Relaxed) as f64 / qn as f64, qn);
             eprintln!("[gpu-icd] kanał odczytów: {} odczytów, średnio {} µs, ucieczek do strumienia sterującego {}", crate::readchan::READS.load(Relaxed), crate::readchan::READ_NS.load(Relaxed) / 1000 / crate::readchan::READS.load(Relaxed).max(1), crate::readchan::FALLBACKS.load(Relaxed));
+            eprintln!("[gpu-icd] skan przed zapytaniem: z niepustą partią {} ({} µs śr.), z pustą partią {} ({} µs śr.)", SCAN_Q[0].load(Relaxed), SCAN_Q_NS[0].load(Relaxed)/1000/SCAN_Q[0].load(Relaxed).max(1), SCAN_Q[1].load(Relaxed), SCAN_Q_NS[1].load(Relaxed)/1000/SCAN_Q[1].load(Relaxed).max(1));
             eprintln!("[gpu-icd] kanał odczytów, zapytania o deskryptory: {} zapytań, średnio {} µs (w tym czekanie na połączenie {} µs), powrotów do strumienia sterującego {}", crate::readchan::QUERIES.load(Relaxed), crate::readchan::QUERY_NS.load(Relaxed) / 1000 / crate::readchan::QUERIES.load(Relaxed).max(1), crate::readchan::QUERY_LOCK_NS.load(Relaxed) / 1000 / crate::readchan::QUERIES.load(Relaxed).max(1), crate::readchan::QUERY_FALLBACKS.load(Relaxed));
             {
                 let n = crate::link::RECV_N.load(Relaxed).max(1);
@@ -2921,6 +2922,9 @@ pub(crate) fn prefetch_reply(ticket: u64, r: &Result<Response, gpu_renderd::clie
 ///
 /// # Safety
 /// Jak `exec`.
+static SCAN_Q: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+static SCAN_Q_NS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], force_async: bool) -> Step {
     let Some(cmd) = COMMANDS.get(op as usize) else { return Step::Done(VK_ERROR_INITIALIZATION_FAILED as u32 as u64) };
     let params = cmd.params();
@@ -3300,10 +3304,15 @@ pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], 
     static DIAG_NOSCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if st.scan_pending && !*DIAG_NOSCAN.get_or_init(|| std::env::var_os("GPU_ICD_DIAG_NOSCAN").is_some()) {
         let t_s = std::time::Instant::now();
+        let batch_empty = st.batch.is_empty();
         st.prescan_fast = true;
         st.settle_memory();
         st.prescan_fast = false;
-        SETTLE_NS[4].fetch_add(t_s.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let dt = t_s.elapsed().as_nanos() as u64;
+        // Licznik: ile skanów przed zapytaniem zzaszło przy pustej partii poleceń (kandydaci do bezpiecznego pominięcia) i ile kosztowały.
+        SCAN_Q[batch_empty as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SCAN_Q_NS[batch_empty as usize].fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+        SETTLE_NS[4].fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
         SETTLE_BY[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     st.stats.query_bytes += bytes.len() as u64;
