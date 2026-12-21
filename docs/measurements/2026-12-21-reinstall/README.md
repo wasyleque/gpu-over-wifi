@@ -24,3 +24,17 @@ Result: the batch is never empty at that point, so a "skip when empty" variant h
 
 The 39.3 FPS is well above 31.5-33.2 of 2026-11-22; the setup changed (fresh Wine prefix, kernel 7.2.15), so the cause is not attributed to any code change. Needs a repeat before it is quoted as an improvement.
 - Test `thunk_passes_more_than_six_integer_arguments_in_order` failed in release after the toolchain update (rustc 1.100.1): LLVM saw the constant test function called through a mismatched signature and dropped stack arguments. `call_thunk` is now `#[inline(never)]` with `black_box` on the pointer (production pointers come from dlsym and were never affected).
+
+## Repeat baseline and hot/cold A/B (Cyberpunk, Low, 1080p, warm cache) - 2026-12-21/22
+
+`vm.unprivileged_userfaultfd=1` set on the desktop (`/etc/sysctl.d/99-gpu-hub.conf`; it was lost with the reset).
+
+| run | FPS avg | min | max | scan time under lock (ms) |
+|---|---|---|---|---|
+| baseline b1 / b2 / b3 | 36.9 / 39.0 / 38.8 | 23.4-25.3 | 56.4-59.6 | 77k / 71k / 80k |
+| `GPU_ICD_HOTCOLD=1` (hc1) | 40.5 | 26.1 | 62.1 | 54k |
+| baseline (base1) | 40.2 | 26.6 | 61.1 | 54k |
+| `GPU_ICD_HOTCOLD=1` (hc2) | 40.2 | 26.1 | 61.1 | 56k |
+| baseline (base2) | 40.3 | 26.0 | 61.2 | 56k |
+
+Result: the new baseline is stable at about 38-40 FPS (it rose over the first runs as shader caches warmed). Interleaved A/B shows hot/cold at 40.5 / 40.2 vs baseline 40.2 / 40.3: **no effect**, and the scan time is equal in both variants (54-56 s), so the scan does not limit FPS here either. This repeats the 2026-11-20 finding on the new setup. Making the scan cheaper is therefore not the next lever; the remaining cost is game code, ICD encoding and kernel work in the game threads.
