@@ -3096,6 +3096,14 @@ pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], 
             }
         }
     }
+    // DIAGNOSTYKA górnej granicy zysku (`GPU_ICD_DIAG_FAKE_DESC=1`): deskryptor bez odpowiedzi serwera (zera) — obraz będzie błędny, liczy się tylko FPS.
+    if cmd.name == "vkGetDescriptorEXT" && slots.len() >= 4 && slots[3] != 0 && slots[2] <= DESC_CACHE_MAX_BYTES {
+        static FAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAKE.get_or_init(|| std::env::var("GPU_ICD_DIAG_FAKE_DESC").is_ok_and(|v| v == "1")) {
+            std::ptr::write_bytes(slots[3] as *mut u8, 0, slots[2] as usize);
+            return Step::Done(0);
+        }
+    }
     // Aktualizacja deskryptorów szablonem: dane zawierają uchwyty, więc rozwijamy ją do zwykłego vkUpdateDescriptorSets.
     if cmd.name == "vkUpdateDescriptorSetWithTemplate" {
         return Step::Done(update_with_template(st, slots));
