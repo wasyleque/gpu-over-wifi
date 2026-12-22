@@ -79,4 +79,12 @@ Run with `GPU_ICD_STATS=periodic` (39.8 FPS, clean 39.6-39.8 earlier), whole run
 - GameThread profile (perf, 169 k samples earlier): mostly kernel `getrusage`/`sched_yield`/`PeekMessage` spin: it is waiting for other threads, so it is not the saturated thread it is natively.
 Conclusion: the critical path is a chain of dependent game-thread hand-offs whose individual latencies we have inflated; none of the candidate levers (scan, server, network, descriptors, clock, cores) moves FPS on its own. Everything is documented; next candidate is a tracing build that timestamps each hand-off (fence signal -> game wake-up) to find which dependency chain sets the 25 ms.
 
+### Day 2, experiments after the decomposition (Cyberpunk, Low, clean unless noted)
+| experiment | result |
+|---|---|
+| 720p instead of 1080p (`UserSettings.json` Resolution) | 39.6 FPS vs 39.8: **resolution independent**, so GPU, video encode/decode and wire transfer of frames are not the limit; CPU/latency bound |
+| `GPU_ICD_DESC_PREFETCH=1` (G1) with stats | 39.7 FPS; 80 170 speculative queries sent and cached, **cache hits still 1**: 27 199 of the game's queries hit a view whose prefetch had not arrived (`G1 debug`: no cache key contains the view at query time). The game queries a view microseconds after creating it, so a speculative query cannot beat the real one |
+| `GPU_ICD_DESC_PREFETCH=1 GPU_ICD_DRAINER=1` (new: `gpu-icd-drain` thread reads deferred replies as they arrive instead of waiting for the next blocked thread) | 39.0 FPS (no gain; still 27 798 same-shape misses): the race is on the request side (view creation is still in the unsent batch), not on the reply side. Kept as an opt-in flag, off by default |
+Server accounting from the November log (cumulative, 1.89 M batches): `cmds` 228 us per batch, `memwrite` 103 us per write; with ~19.6 batches and ~19 memory writes per frame that is about 6.5 ms of serial control-thread work per 25 ms frame.
+
 Other finding: the hub `gpu-renderd` was killed by SIGSEGV on 2026-12-21 21:06 UTC (journal); cause not yet analysed.

@@ -3111,6 +3111,25 @@ pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], 
                     }
                 };
                 PREFETCH_MISS_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if why == 2 && std::env::var_os("GPU_ICD_DEBUG_G1").is_some() {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                        eprintln!("[gpu-icd] G1 debug: klucz gry ({} B) {}", key.len(), hex(key));
+                        let vb = view.to_le_bytes();
+                        let g = DESC_CACHE.read().unwrap_or_else(|e| e.into_inner());
+                        let mut shown = 0;
+                        if let Some(m) = g.as_ref() {
+                            for k in m.keys().filter(|k| k.windows(8).any(|w| w == vb)) {
+                                if shown < 3 {
+                                    eprintln!("[gpu-icd] G1 debug: klucz cache ({} B) {}", k.len(), hex(k));
+                                }
+                                shown += 1;
+                            }
+                        }
+                        eprintln!("[gpu-icd] G1 debug: kluczy w cache z tym widokiem: {shown}");
+                    }
+                }
             }
         }
         // Które formaty tekseli i jakie wejścia zostają na serwerze mimo syntezy (do wyboru, co dopisać do tabeli).

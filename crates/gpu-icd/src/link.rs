@@ -54,6 +54,47 @@ impl Shared {
         let mut t = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         t.deferred.push((ticket, 0));
         t.deferred.push((ticket + 1, 1));
+        drop(t);
+        self.cv.notify_all();
+    }
+
+    /// Wątek odczytujący odroczone odpowiedzi od razu po ich nadejściu (`GPU_ICD_DRAINER=1`), zamiast czekać na następnego czekającego (patrz `recv_at`).
+    /// Bez niego spekulacyjne deskryptory (G1) i odroczone oczekiwania wpadają do cache dopiero, gdy jakiś wątek zablokuje się na późniejszym bilecie,
+    /// czyli zwykle PO zapytaniu gry o ten sam deskryptor.
+    fn spawn_drainer(shared: &Arc<Shared>) {
+        let weak = Arc::downgrade(shared);
+        let _ = std::thread::Builder::new().name("gpu-icd-drain".into()).spawn(move || loop {
+            let Some(sh) = weak.upgrade() else { return };
+            let mut t = sh.turn.lock().unwrap_or_else(|e| e.into_inner());
+            let kind = loop {
+                if t.broken {
+                    return;
+                }
+                let served = t.served;
+                if !t.draining {
+                    if let Some(k) = t.deferred.iter().find(|d| d.0 == served).map(|d| d.1) {
+                        break k;
+                    }
+                }
+                t = sh.cv.wait_timeout(t, std::time::Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+                if Arc::strong_count(&sh) <= 1 {
+                    return;
+                }
+            };
+            let served = t.served;
+            t.draining = true;
+            drop(t);
+            let r = sh.read_one();
+            Self::finish_deferred(kind, served, &r);
+            let mut t = sh.turn.lock().unwrap_or_else(|e| e.into_inner());
+            t.deferred.retain(|d| d.0 != served);
+            t.served += 1;
+            t.draining = false;
+            if matches!(r, Err(ClientError::Io(_) | ClientError::Closed | ClientError::Frame(_) | ClientError::Msg(_))) {
+                t.broken = true;
+            }
+            sh.cv.notify_all();
+        });
     }
 
     /// Obrabia odroczoną odpowiedź: kod wyniku różny od 0 albo błąd serwera zostaje zapamiętany w `DEFERRED_FAIL` (zgłoszony przy następnym wywołaniu).
@@ -759,6 +800,9 @@ impl Link {
         let direct_stream = stream.try_clone()?;
         let mut writer = stream;
         let shared = Arc::new(Shared { turn: Mutex::new(Turn { served: 0, broken: false, deferred: Vec::new(), draining: false }), cv: Condvar::new(), reader: Mutex::new(Reader { stream: reader, frames: FrameReader::new() }) });
+        if std::env::var("GPU_ICD_DRAINER").is_ok_and(|v| v == "1") {
+            Shared::spawn_drainer(&shared);
+        }
         let out = Arc::new(Out { q: Mutex::new(OutState { queue: VecDeque::new(), bytes: 0, closed: false, broken: false }), data: Condvar::new(), space: Condvar::new(), work: Mutex::new(VecDeque::new()), work_cv: Condvar::new(), work_closed: std::sync::atomic::AtomicBool::new(false) });
         let (o, sh) = (out.clone(), shared.clone());
         let sender = std::thread::Builder::new()
