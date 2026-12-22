@@ -68,4 +68,15 @@ Per-thread CPU (thread sampler): native `GameThread` 101 % (saturated, ~11 ms/fr
 ### Open
 The frame is not limited by the scan, the server, the clock or core contention. A descriptor-token scheme (client writes a token into the descriptor memory, the server substitutes the real descriptor when the memory is written) would remove the 43 k blocking queries; expected gain is bounded by the ~7 % blocked time of the dispatcher threads, so it is not a path to +50 %.
 
+### Day 2 (2026-12-22, later): wait chain decomposition, still no lever
+Run with `GPU_ICD_STATS=periodic` (39.8 FPS, clean 39.6-39.8 earlier), whole run 9 864 frames:
+- Real TCP ping-pong desktop<->hub (32-byte messages, NODELAY): **p50 54 us** (ICMP shows 340 us, misleading). Both NICs igc 2.5 GbE, direct link: the network RTT is not the cause of the multi-ms waits.
+- Blocking `vkWaitSemaphores`: 82 373 of 288 731 (the rest return early); each costs 4.7 ms in total on the calling vkd3d thread: 0.9 ms `exec_begin` under the instance lock (scan before the pending batch, 1.2 ms per scan, 61.8 k scans, never with an empty batch), 3.2 ms waiting for the reply (0.77 ms of it waiting for its turn behind other replies), 0.5 ms lock wait at finish. They run on `vkd3d_fence`/`vkd3d_queue`/`vkd3d-swapchain` threads, not on GameThread (64 blocking waits there).
+- 80 591 waits cannot return early because `hot` windows (HOTCOLD) are attached; with HOTCOLD off they return early (measured neutral earlier).
+- `vkGetDescriptorEXT`: 43 518 server queries, descriptor cache hits 1 (every view is unique); 2.7 ms avg per query, of which ~1.2 ms is the scan before the query. `GPU_ICD_DESC_PREFETCH` and `GPU_ICD_DESC_CHAN` already exist and were measured neutral/negative (2026-11-19, 2026-11-22), so the token scheme would most likely be neutral as well.
+- Server side per command: 0.2-1.3 us (CmdDraw*, binds), `vkQueueSubmit2` 10.7 us, so replay speed is not the limit.
+- Frame delivery: submit->display latency 13 ms avg, game throttling 0 ms: the video path does not gate the game.
+- GameThread profile (perf, 169 k samples earlier): mostly kernel `getrusage`/`sched_yield`/`PeekMessage` spin: it is waiting for other threads, so it is not the saturated thread it is natively.
+Conclusion: the critical path is a chain of dependent game-thread hand-offs whose individual latencies we have inflated; none of the candidate levers (scan, server, network, descriptors, clock, cores) moves FPS on its own. Everything is documented; next candidate is a tracing build that timestamps each hand-off (fence signal -> game wake-up) to find which dependency chain sets the 25 ms.
+
 Other finding: the hub `gpu-renderd` was killed by SIGSEGV on 2026-12-21 21:06 UTC (journal); cause not yet analysed.
