@@ -2136,7 +2136,11 @@ unsafe fn forward_inner(op: u16, ints: [u64; 14], floats: [f64; 8]) -> u64 {
     {
         static HOLD_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let us = *HOLD_US.get_or_init(|| std::env::var("GPU_ICD_DIAG_LOCKHOLD_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-        if us > 0 {
+        // `GPU_ICD_DIAG_LOCKHOLD_ONLY=wait|other`: przytrzymanie tylko przy oczekiwaniach na semafor (wait) albo tylko przy pozostałych poleceniach (other).
+        static ONLY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let only = *ONLY.get_or_init(|| match std::env::var("GPU_ICD_DIAG_LOCKHOLD_ONLY").as_deref() { Ok("wait") => 1, Ok("other") => 2, _ => 0 });
+        let is_wait = matches!(cmd.name, "vkWaitSemaphores" | "vkWaitSemaphoresKHR");
+        if us > 0 && (only == 0 || (only == 1) == is_wait) {
             let t = std::time::Instant::now();
             while t.elapsed().as_micros() < us as u128 {
                 std::hint::spin_loop();
@@ -2431,6 +2435,7 @@ fn periodic_stats(stats: &Stats) {
             eprintln!("[gpu-icd] rozbicie skanu: take_dirty_all {:.0} ms (w tym ioctl PAGEMAP_SCAN {:.0} ms w {} wywołaniach, {:.0} µs/wywołanie), przetwarzanie pamięci {:.0} ms w {} wejściach ({:.0} µs/wejście)",
                 stats.t_scan_bulk_ns as f64 / 1e6, io_ns as f64 / 1e6, io_n, io_ns as f64 / 1e3 / io_n.max(1) as f64,
                 stats.t_scan_mem_ns as f64 / 1e6, stats.scan_mem_n, stats.t_scan_mem_ns as f64 / 1e3 / stats.scan_mem_n.max(1) as f64);
+            eprintln!("[gpu-icd] ioctl PAGEMAP_SCAN: średnio {:.1} KiB zakresu i {:.2} regionów na wywołanie", crate::memtrack::IOCTL_BYTES.load(Relaxed) as f64 / 1024.0 / io_n.max(1) as f64, crate::memtrack::IOCTL_REGIONS.load(Relaxed) as f64 / io_n.max(1) as f64);
         }
         {
             use std::sync::atomic::Ordering::Relaxed as R;

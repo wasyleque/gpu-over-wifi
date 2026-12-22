@@ -225,6 +225,8 @@ impl Tracker {
             if n < 0 {
                 return None;
             }
+            IOCTL_BYTES.fetch_add(end.min(if arg.walk_end > cur { arg.walk_end } else { end }) - cur, std::sync::atomic::Ordering::Relaxed);
+            IOCTL_REGIONS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             for r in &regions[..n as usize] {
                 let (a, b) = (r.start as usize - self.base, r.end as usize - self.base);
                 match out.last_mut() {
@@ -272,6 +274,8 @@ impl Tracker {
             if n < 0 {
                 return None;
             }
+            IOCTL_BYTES.fetch_add(end.min(if arg.walk_end > cur { arg.walk_end } else { end }) - cur, std::sync::atomic::Ordering::Relaxed);
+            IOCTL_REGIONS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             for r in &regions[..n as usize] {
                 let (a, b) = (r.start as usize - self.base, r.end as usize - self.base);
                 match out.last_mut() {
@@ -539,6 +543,8 @@ pub fn scan_report() -> Option<String> {
 
 /// Rozbicie czasu skanu: sam `ioctl(PAGEMAP_SCAN)` (ns i liczba wywołań, w tym kolejne porcje przy dziurach).
 pub static IOCTL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IOCTL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IOCTL_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static IOCTL_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Diagnostyka skanów zbiorczych: wywołania, skanowane przedziały i strony, zwrócone zakresy i strony zapisane.
