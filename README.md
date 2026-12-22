@@ -151,10 +151,17 @@ All numbers are from single lab runs, not statistics: treat them as orders of ma
 | 2026-11-21 | Ryzen 5 1600X desktop, 2.5 Gb/s | **Overall 28.3-28.5 FPS** (Mountain Peak 29.9, Syria 28.6, Geothermal Valley 26.6); the same with the new options off: 28.5 | DX11/DXVK has no fixed read-back windows, so the differential read-back does not apply; [`docs/measurements/2026-11-21-rottr-desktop`](docs/measurements/2026-11-21-rottr-desktop/README.md) |
 | 2026-11-05 | Ryzen 5 4500U laptop, 1 Gb/s | **Overall 25-26 FPS** (Mountain Peak ~38-40, Syria ~18, Geothermal Valley ~19); 9.6 FPS at the start of that round, 1-2 FPS at the first attempt | several Vulkan instances per process routed correctly, whole device-local memories read through a GPU copy; zstd with the previously sent content as a dictionary (wire bytes -53 %), hardware CRC32C, descriptor-buffer memories not refreshed, long `vkWaitSemaphores` returned early with the server executing them in stream order (audited, 0 misses); identical builds differ by about +-4 %; [`docs/measurements/2026-11-05-rottr`](docs/measurements/2026-11-05-rottr/README.md) |
 
+### Tomb Raider (2013, Game of the Year Edition, Proton, built-in benchmark)
+
+| Date | Client | Result | What changed / what limits it |
+|---|---|---|---|
+| 2026-12-22 (native reference) | Ryzen 5 1600X desktop, native GTX 1080 Ti | **198.0 FPS average** (min 116.6, max 254.0) | screenshot of the built-in statistics; not yet measured through the ICD |
+
 ### Shadow of the Tomb Raider (Epic, Proton, DirectX 12 -> vkd3d-proton, built-in benchmark, Full HD, high)
 
 | Date | Client | Result | What changed / what limits it |
 |---|---|---|---|
+| 2026-12-22 (native reference, after the reinstall) | same desktop, native GTX 1080 Ti, High preset, DX12 | **71 FPS average** (min 36, 11 057 frames; GPU bound 41 %; CPU game 102, CPU render 77, GPU 75 FPS average; 95 %: 42 ms GPU) | screenshot of the built-in results screen; the remote run (42.8-44.4 on 2026-11-22) was about 60 % of this; not yet re-measured through the ICD on the new setup |
 | 2026-11-22 | Ryzen 5 1600X desktop, 2.5 Gb/s, vsync off | **42.8-44.4 FPS average** (p50 21.4 ms, p99 43 ms, 0 frames over 200 ms), native DX12 on the GTX 1080 Ti: 74 | sparse-memory queries cached (35.1 -> 38.2), five more texel-buffer formats synthesised locally (42.8). A CPU profile shows the game's own code at ~46 %, the kernel 22 %, our driver 16 %: the gap to native is mostly latency and ordering, not our CPU cost. Details: [`docs/measurements/2026-11-22-sottr/`](docs/measurements/2026-11-22-sottr/README.md) |
 | 2026-11-22 (DX11 fallback) | same desktop | **25 FPS average** | DirectX 12 did not start: the driver reported no sparse (tiled) resources |
 
