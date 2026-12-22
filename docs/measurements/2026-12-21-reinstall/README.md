@@ -38,3 +38,34 @@ The 39.3 FPS is well above 31.5-33.2 of 2026-11-22; the setup changed (fresh Win
 | baseline (base2) | 40.3 | 26.0 | 61.2 | 56k |
 
 Result: the new baseline is stable at about 38-40 FPS (it rose over the first runs as shader caches warmed). Interleaved A/B shows hot/cold at 40.5 / 40.2 vs baseline 40.2 / 40.3: **no effect**, and the scan time is equal in both variants (54-56 s), so the scan does not limit FPS here either. This repeats the 2026-11-20 finding on the new setup. Making the scan cheaper is therefore not the next lever; the remaining cost is game code, ICD encoding and kernel work in the game threads.
+
+## Night of 2026-12-22: where the Cyberpunk frame time goes (target was +50 %; not reached)
+
+All runs: Cyberpunk 2077 benchmark, Low, 1920x1080 fullscreen, warm caches, ICD 0.3.83-0.3.84.
+
+### Debug overhead (as requested: "remember the influence of debug on the benchmark")
+Interleaved A/B with and without `GPU_ICD_STATS`, `GPU_ICD_PTRACE`, `GPU_ICD_LOG`: debug 39.7 / 40.5, clean 40.4 / 40.3 FPS: **no measurable client-side effect**. `GPU_RENDERD_STATS` on the hub seems to cost 3-5 % (38.3 with it vs 39.6-40.2 without; clean baseline after switching it off: 39.8 / 39.6), so server statistics are kept off for FPS numbers.
+
+### Native reference at the same preset (GTX 1080 Ti, same desktop): 88.5 FPS (min 67.0, max 114.6)
+Per-thread CPU (thread sampler): native `GameThread` 101 % (saturated, ~11 ms/frame, it is the bottleneck), `redDispatcher*` 577 % in total. Through our ICD at 40 FPS: `GameThread` 77 % (not saturated: it waits), 11 `redDispatcher*` at 55-61 % each, `gpu-icd-frame0/1` 19 % each, `gpu-icd-video` 24 %. Game worker threads spin (a single JIT loop at 0x143ac8ee3..f05 dominates their samples), so their CPU time is not a measure of useful work.
+
+### Profile (perf, 25 s, 169k samples)
+76 % game code (Wine JIT), 12.4 % kernel, 4.6 % `libgpu_icd`, 3.1 % libc. The ICD itself is a small part of the CPU.
+
+### Hypotheses measured and rejected
+| hypothesis | experiment | result |
+|---|---|---|
+| scan of app writes limits FPS | `GPU_ICD_HOTCOLD=1`; `GPU_ICD_PRESCAN=1` (scan time under the lock 74 s -> 39 s) | FPS unchanged (40.5/40.2 vs 40.2/40.3; 38.2/37.4 vs 38.4/38.3) |
+| scan is skippable when the command batch is empty | counter | batch was empty 0 times in ~64 000 scans before queries |
+| server (hub) is the bottleneck | server statistics | control thread busy ~40 %, command handling 37 s + memory writes 16 s + frame encode 19 s per ~210 s, submit completes in 0.41 ms |
+| game threads and ICD threads fight for cores | `taskset` on the game: 12 / 10 / 8 / 6 CPUs | 39.4 / 37.8 / 36.9 / 33.5-34.3 FPS: fewer CPUs is monotonically worse, no contention gain |
+| CPU clock is low | frequency sampling | 3.6 GHz all cores (boost limit 4.1), at most a few percent |
+| latency of server replies limits FPS | server-side artificial delay per query (`GPU_RENDERD_DIAG_QUERY_DELAY_US`, diagnostic): 0 / 150 / 300 / 600 us -> 40.2 / 31.5 / 25.2 / 16.6 FPS | the frame time grows by 46 x delay: this only shows that the control stream is sequential (the sleep blocks the whole stream), **it does not locate the critical path**; inconclusive by design |
+
+### Round trips by command (one benchmark run, 8465 frames in the log)
+`vkWaitSemaphores` 262 356 (84 %), `vkGetDescriptorEXT` 43 658 (image descriptors; buffer and texel descriptors are synthesized locally), everything else < 1 000 each. The `redDispatcher*` threads block on `vkGetDescriptorEXT` about 3 500 times each for about 7 s per thread (about 1.9 ms per query).
+
+### Open
+The frame is not limited by the scan, the server, the clock or core contention. A descriptor-token scheme (client writes a token into the descriptor memory, the server substitutes the real descriptor when the memory is written) would remove the 43 k blocking queries; expected gain is bounded by the ~7 % blocked time of the dispatcher threads, so it is not a path to +50 %.
+
+Other finding: the hub `gpu-renderd` was killed by SIGSEGV on 2026-12-21 21:06 UTC (journal); cause not yet analysed.

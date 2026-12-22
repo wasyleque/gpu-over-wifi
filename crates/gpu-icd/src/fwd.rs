@@ -2309,6 +2309,12 @@ fn periodic_stats(stats: &Stats) {
             let qn = FETCH_Q_N.load(Relaxed).max(1);
             eprintln!("[gpu-icd] kolejka nadawcza przed odczytem leniwym: średnio {} KB w {:.1} partiach ({} odczytów)", FETCH_Q_BYTES.load(Relaxed) / qn / 1024, FETCH_Q_ITEMS.load(Relaxed) as f64 / qn as f64, qn);
             eprintln!("[gpu-icd] kanał odczytów: {} odczytów, średnio {} µs, ucieczek do strumienia sterującego {}", crate::readchan::READS.load(Relaxed), crate::readchan::READ_NS.load(Relaxed) / 1000 / crate::readchan::READS.load(Relaxed).max(1), crate::readchan::FALLBACKS.load(Relaxed));
+            {
+                let mut v = RT_BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                let top: Vec<String> = v.iter().take(14).map(|(n, c)| format!("{} {}x", n.trim_start_matches("vk"), c)).collect();
+                eprintln!("[gpu-icd] obiegi po sieci wg polecenia: {}", top.join("; "));
+            }
             eprintln!("[gpu-icd] skan przed zapytaniem: z niepustą partią {} ({} µs śr.), z pustą partią {} ({} µs śr.)", SCAN_Q[0].load(Relaxed), SCAN_Q_NS[0].load(Relaxed)/1000/SCAN_Q[0].load(Relaxed).max(1), SCAN_Q[1].load(Relaxed), SCAN_Q_NS[1].load(Relaxed)/1000/SCAN_Q[1].load(Relaxed).max(1));
             eprintln!("[gpu-icd] kanał odczytów, zapytania o deskryptory: {} zapytań, średnio {} µs (w tym czekanie na połączenie {} µs), powrotów do strumienia sterującego {}", crate::readchan::QUERIES.load(Relaxed), crate::readchan::QUERY_NS.load(Relaxed) / 1000 / crate::readchan::QUERIES.load(Relaxed).max(1), crate::readchan::QUERY_LOCK_NS.load(Relaxed) / 1000 / crate::readchan::QUERIES.load(Relaxed).max(1), crate::readchan::QUERY_FALLBACKS.load(Relaxed));
             {
@@ -2922,6 +2928,8 @@ pub(crate) fn prefetch_reply(ticket: u64, r: &Result<Response, gpu_renderd::clie
 ///
 /// # Safety
 /// Jak `exec`.
+/// Obiegi po sieci przy zapytaniach/oczekiwaniach wg nazwy polecenia (tylko przy `GPU_ICD_STATS`).
+static RT_BY_NAME: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
 static SCAN_Q: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 static SCAN_Q_NS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -3317,6 +3325,13 @@ pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], 
     }
     st.stats.query_bytes += bytes.len() as u64;
     st.stats.roundtrips += 1;
+    if flags().periodic {
+        let mut m = RT_BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+        match m.iter_mut().find(|(n, _)| *n == cmd.name) {
+            Some((_, c)) => *c += 1,
+            None => m.push((cmd.name, 1)),
+        }
+    }
     // Po oczekiwaniu trzeba odświeżyć odwzorowane pamięci: żądania wysyłamy zaraz za `Sync`, w tym samym obiegu po sieci.
     let pre_ids: Vec<u64> = if cmd.class == CmdClass::Sync && st.gpu_dirty { st.refresh_ids() } else { Vec::new() };
     // Wszystko (zaległa partia poleceń, zapytanie, Sync i odświeżenia) idzie jednym zapisem do gniazda, czyli jednym pakietem.

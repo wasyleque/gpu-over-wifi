@@ -531,7 +531,15 @@ impl<B: GpuBackend> Session<B> {
                     }
                     self.note_async("MemWrite", r)
                 }
-                Request::Query { data } => match self.timed(2, |b| b.query(&data)) {
+                Request::Query { data } => match {
+                    // DIAGNOSTYKA (`GPU_RENDERD_DIAG_QUERY_DELAY_US`): sztuczne opóźnienie odpowiedzi na zapytania, żeby zmierzyć czułość FPS na opóźnienie.
+                    static DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    let d = *DELAY.get_or_init(|| std::env::var("GPU_RENDERD_DIAG_QUERY_DELAY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+                    if d > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(d));
+                    }
+                    self.timed(2, |b| b.query(&data))
+                } {
                     Ok(v) => Response::Data(v),
                     Err(code) => Response::Error { code, message: "query error".to_string() },
                 },
