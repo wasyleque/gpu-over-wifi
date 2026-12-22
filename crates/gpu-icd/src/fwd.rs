@@ -2242,6 +2242,19 @@ unsafe fn forward_inner(op: u16, ints: [u64; 14], floats: [f64; 8]) -> u64 {
                 let t_ph1 = std::time::Instant::now();
                 crate::watchdog::phase(crate::watchdog::WAIT_REPLY, p.base);
                 let resp = p.receive();
+                // DIAGNOSTYKA łańcucha zależności: `GPU_ICD_DIAG_WAITDELAY_US=<µs>` opóźnia (bez blokady) powrót z blokującego oczekiwania na semafor.
+                {
+                    static D: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                    let us = *D.get_or_init(|| std::env::var("GPU_ICD_DIAG_WAITDELAY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+                    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                    let name = NAME.get_or_init(|| std::env::var("GPU_ICD_DIAG_DELAY_CMD").unwrap_or_else(|_| "vkWaitSemaphores".into()));
+                    if us > 0 && cmd.name.starts_with(name.as_str()) {
+                        let t = std::time::Instant::now();
+                        while t.elapsed().as_micros() < us as u128 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
                 let t_ph2 = std::time::Instant::now();
                 crate::watchdog::phase(crate::watchdog::WAIT_LOCK_FINISH, p.base);
                 let t_lock = std::time::Instant::now();
