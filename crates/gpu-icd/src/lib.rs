@@ -81,6 +81,9 @@ struct InstanceObj {
     /// Identyfikator w protokole; zawsze pod offsetem 8 (tłumaczenie uchwytów dyspozycyjnych).
     remote: u64,
     state: Mutex<InstState>,
+    /// Polecenia z wywołań bez blokady instancji (`vkEndCommandBuffer`, `vkResetCommandPool`, `GPU_ICD_LOCKLESS=1`); dołączane do partii przy najbliższym `lock_state`.
+    pending: Mutex<Vec<u8>>,
+    pending_len: std::sync::atomic::AtomicUsize,
 }
 
 struct InstState {
@@ -387,6 +390,8 @@ unsafe extern "C" fn create_instance(info: *const u8, _alloc: *const c_void, out
     let obj = Box::into_raw(Box::new(InstanceObj {
         loader_data: 0,
         remote,
+        pending: Mutex::new(Vec::new()),
+        pending_len: std::sync::atomic::AtomicUsize::new(0),
         state: Mutex::new(InstState {
             client: match link::Link::from_client(client) {
                 Ok(l) => l,

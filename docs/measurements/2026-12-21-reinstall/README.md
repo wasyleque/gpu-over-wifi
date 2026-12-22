@@ -95,4 +95,15 @@ Server accounting from the November log (cumulative, 1.89 M batches): `cmds` 228
 - `GameThread` is in ICD calls only 5 % of the time and only waits for the lock.
 Reading: the lock is a real serialization point (the same picture as on 2026-11-19), but earlier attempts to shorten its hold time (prescan 74 -> 39 s, 3 repeats) did not move FPS, so either the lock-holding calls are not on the critical path or the remaining hold time is still enough. Not proven either way. The next real experiment would be to take the cheap calls (`vkResetCommandPool`, `vkEndCommandBuffer`, `vkQueueSubmit2`) off the global lock (per-command-pool and per-queue locking), which is a larger refactor.
 
+### Day 2 (night): is the instance lock on the critical path? (Cyberpunk, Low, 0.3.94 + diagnostics)
+**Sensitivity test** (`GPU_ICD_DIAG_LOCKHOLD_US`, spins that long under the instance lock at every locked entry): 0 us -> 39.1 FPS, **50 us -> 27.7 FPS** (frame +10.4 ms, about 200 locked entries per frame on the path). (A first sweep was spoilt because a background copy of the script ran concurrently with my foreground runs; it was discarded and redone one run at a time.) So lock hold time matters a lot.
+**But removing the cheap entries does not help** (`GPU_ICD_LOCKLESS`: `vkEndCommandBuffer` and `vkResetCommandPool` record into a separate per-instance queue that the next `lock_state` merges into the batch; ordering kept, flush at the batch threshold):
+| mode | FPS |
+|---|---|
+| baseline (0 / 0 / 0 us hold) | 39.1, 38.6 |
+| `LOCKLESS=2` (End only) | 39.4 |
+| `LOCKLESS=3` (Reset only) | 38.3 |
+| `LOCKLESS=1` (both) | 33.0, 33.3, 33.0 (try_lock flush), **34.4** (blocking flush at the threshold) |
+With both, the lock wait of the dispatchers is gone (total wait 410 s -> 175 s in the log) but each blocking wait holds the lock longer (exec_begin 924 -> 1186 us, because the bigger merged batch is flushed inside it) and FPS drops 12-15 %. Reading: the entries that matter are the long holders (blocking waits: scan + flush under the lock, ~80 % of all hold time), not the cheap ones; the cheap entries merely queue behind them. The option stays in the code, off by default. The real lever is the hold time of `vkWaitSemaphores` (about 0.9-1.2 ms per blocking wait, 82 k per run): scan and send must leave the lock without breaking the order guarantee (writes before the batch that contains the submit).
+
 Other finding: the hub `gpu-renderd` was killed by SIGSEGV on 2026-12-21 21:06 UTC (journal); cause not yet analysed.

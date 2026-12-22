@@ -221,6 +221,12 @@ pub struct Flags {
     pub fastpath: bool,
 }
 
+/// `GPU_ICD_LOCKLESS`: 1 = oba polecenia, 2 = tylko `vkEndCommandBuffer`, 3 = tylko `vkResetCommandPool`.
+fn lockless_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if flags().eager_push_us == 0 { std::env::var("GPU_ICD_LOCKLESS").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 })
+}
+
 pub fn flags() -> &'static Flags {
     static F: std::sync::OnceLock<Flags> = std::sync::OnceLock::new();
     F.get_or_init(|| Flags {
@@ -1942,7 +1948,59 @@ unsafe fn drain_cb(st: &mut InstState, cb: u64) {
 
 /// Blokada stanu instancji.
 pub(crate) fn lock_state(inst: &InstanceObj) -> std::sync::MutexGuard<'_, InstState> {
-    lock(&inst.state)
+    let mut g = lock(&inst.state);
+    // Polecenia zebrane bez blokady (patrz `cheap_record`) wchodzą do wspólnej partii przed wszystkim, co ten wątek zrobi pod blokadą.
+    if inst.pending_len.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        let mut p = inst.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.is_empty() {
+            g.batch.append(&mut p);
+            inst.pending_len.store(0, std::sync::atomic::Ordering::Release);
+            g.stats.commands += 2;
+        }
+        drop(p);
+        if g.batch.len() > batch_flush() {
+            g.flush();
+        }
+    }
+    g
+}
+
+/// `vkEndCommandBuffer` i `vkResetCommandPool` bez blokady instancji (`GPU_ICD_LOCKLESS=1`): zebrane polecenia bufora i samo polecenie trafiają do osobnej kolejki,
+/// którą następny wchodzący pod blokadę wątek dołącza do partii. Kolejność w obrębie jednego bufora/puli zachowana (jedna kolejka, zewnętrzna synchronizacja aplikacji),
+/// a każde polecenie zależne (zgłoszenie, oczekiwanie, zapytanie) wchodzi pod blokadę, czyli dołącza kolejkę przed sobą.
+///
+/// # Safety
+/// Argumenty muszą pochodzić z wywołania aplikacji zgodnego z sygnaturą polecenia.
+unsafe fn cheap_record(op: u16, cmd: &gpu_proto::meta::CommandMeta, ints: &[u64; 14], floats: &[f64; 8], inst: &InstanceObj) -> bool {
+    let params = cmd.params();
+    let mut slots = [0u64; 32];
+    if params.len() > slots.len() {
+        return false;
+    }
+    fill_slots(params, ints, floats, &mut slots);
+    let mut e = Encoder::new();
+    if encode_command(op, slots.as_ptr() as *const u8, &mut e, &IcdCtx).is_err() {
+        return false;
+    }
+    let bytes = e.finish();
+    let mut data: Vec<u8> = Vec::new();
+    if cmd.name == "vkEndCommandBuffer" {
+        if slots[0] == 0 {
+            return false;
+        }
+        data = (*(slots[0] as *const DispObj)).take();
+    }
+    let mut p = inst.pending.lock().unwrap_or_else(|e| e.into_inner());
+    p.extend_from_slice(&data);
+    p.extend_from_slice(&bytes);
+    let len = p.len();
+    inst.pending_len.store(len, std::sync::atomic::Ordering::Release);
+    drop(p);
+    // Duża kolejka: spróbuj (bez czekania) wziąć blokadę i wysłać, żeby strumień nie czekał do następnego zgłoszenia (jak przy zwykłym przekroczeniu progu partii).
+    if len > batch_flush() {
+        drop(lock_state(inst));
+    }
+    true
 }
 
 /// Czy wywołanie jest odpytywaniem stanu synchronizacji (semafor czasowy, płotek): pętla bez końca na takim wywołaniu nie pojawia się w
@@ -2049,6 +2107,9 @@ unsafe fn forward_inner(op: u16, ints: [u64; 14], floats: [f64; 8]) -> u64 {
         return 0;
     }
     let Some(inst) = state_for(cmd, ints[0]) else { return VK_ERROR_INITIALIZATION_FAILED as u32 as u64 };
+    if lockless_mode() != 0 && (matches!(cmd.name, "vkEndCommandBuffer") && lockless_mode() != 3 || matches!(cmd.name, "vkResetCommandPool") && lockless_mode() != 2) && cheap_record(op, cmd, &ints, &floats, inst) {
+        return 0;
+    }
     // Zapytania o możliwości karty z cache nie wchodzą w blokadę instancji (11 tys. wejść i 3,2 s czekania na 1 969 klatek Rise of the Tomb Raider).
     if query_cacheable(cmd.name) {
         if let Some(r) = query_cache_lockfree(op, cmd, inst, &ints, &floats) {
@@ -2071,6 +2132,17 @@ unsafe fn forward_inner(op: u16, ints: [u64; 14], floats: [f64; 8]) -> u64 {
     }
     LOCK_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hold = HoldTimer(std::time::Instant::now(), op);
+    // DIAGNOSTYKA czułości na blokadę: `GPU_ICD_DIAG_LOCKHOLD_US=<µs>` przytrzymuje blokadę instancji o tyle przy każdym wejściu (aktywne czekanie).
+    {
+        static HOLD_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let us = *HOLD_US.get_or_init(|| std::env::var("GPU_ICD_DIAG_LOCKHOLD_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if us > 0 {
+            let t = std::time::Instant::now();
+            while t.elapsed().as_micros() < us as u128 {
+                std::hint::spin_loop();
+            }
+        }
+    }
     let fail = |e: i32| -> u64 { e as u32 as u64 };
     if st.device_lost && cmd.ret == Ret::VkResult {
         return fail(VK_ERROR_DEVICE_LOST);
