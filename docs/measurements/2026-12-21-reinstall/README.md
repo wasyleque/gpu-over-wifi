@@ -87,4 +87,12 @@ Conclusion: the critical path is a chain of dependent game-thread hand-offs whos
 | `GPU_ICD_DESC_PREFETCH=1 GPU_ICD_DRAINER=1` (new: `gpu-icd-drain` thread reads deferred replies as they arrive instead of waiting for the next blocked thread) | 39.0 FPS (no gain; still 27 798 same-shape misses): the race is on the request side (view creation is still in the unsent batch), not on the reply side. Kept as an opt-in flag, off by default |
 Server accounting from the November log (cumulative, 1.89 M batches): `cmds` 228 us per batch, `memwrite` 103 us per write; with ~19.6 batches and ~19 memory writes per frame that is about 6.5 ms of serial control-thread work per 25 ms frame.
 
+### Day 2 (late): timeline window on the current build (`GPU_ICD_TIMELINE=100`, 38.7 FPS with diagnostics)
+864 ICD calls in a 350 ms window (about 14 frames), by thread (time inside ICD calls / instance-lock wait): `vkd3d_fence` 551 / 160 ms (158 % of the window: two fence threads), `redDispatcher*` 482 / **298 ms**, `vkd3d_queue` 362 / 155 ms, `vkd3d-swapchain` 86 / 14 ms, `GameThread` 16 / 16 ms (13 calls).
+- The global instance lock is waited on for **643 ms in a 350 ms window**: on average 1.8 threads are queued on it.
+- Calls that do no network work are dominated by lock wait: `vkResetCommandPool` 143 ms of which 120 ms lock, `vkEndCommandBuffer` 91 / 75, `vkQueueSubmit2` 92 / 76, `vkGetDeviceImageMemoryRequirements` 60 / 52.
+- `redDispatcher11` sits inside ICD calls for 79 % of the window (the other dispatchers 4-12 %): resource creation and queries, serial; probably a streaming or setup job.
+- `GameThread` is in ICD calls only 5 % of the time and only waits for the lock.
+Reading: the lock is a real serialization point (the same picture as on 2026-11-19), but earlier attempts to shorten its hold time (prescan 74 -> 39 s, 3 repeats) did not move FPS, so either the lock-holding calls are not on the critical path or the remaining hold time is still enough. Not proven either way. The next real experiment would be to take the cheap calls (`vkResetCommandPool`, `vkEndCommandBuffer`, `vkQueueSubmit2`) off the global lock (per-command-pool and per-queue locking), which is a larger refactor.
+
 Other finding: the hub `gpu-renderd` was killed by SIGSEGV on 2026-12-21 21:06 UTC (journal); cause not yet analysed.
