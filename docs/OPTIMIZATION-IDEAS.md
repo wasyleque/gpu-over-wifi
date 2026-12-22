@@ -131,3 +131,5 @@ i podróżuje razem z odpowiedzią. Wymaga zmiany protokołu (nowa wiadomość `
 
 ## 2026-11-22: osobny kanał dla dużych zapisów pamięci (zapytania za zapisami w kolejce TCP)
 Plan i kryteria sukcesu/porażki: [`DESIGN-bulk-channel.md`](DESIGN-bulk-channel.md). Zmierzony średni koszt kolejki to ok. 0,4 ms na klatkę (górna granica zysku +1-3% FPS), ale ogon (zapytania 30-95 ms w fazie ładowania, klatki > 60 ms) może się poprawić; najpierw sprawdzić tańszą hipotezę (backpressure kolejki trzymany pod blokadą instancji), potem budować. Niewdrożone.
+
+- **W1 — 32-bitowa wersja ICD (i686) dla gier 32-bitowych** (2026-12-22, Claude) · Powód: Tomb Raider 2013 GOTY (`TombRaider.exe` 32-bit) nie startuje przez ICD: 32-bitowy loader Vulkana (DXVK) nie widzi 64-bitowego ICD. Dotyczy też innych starych gier (np. DX9 przez DXVK). · Plan: cel `i686-unknown-linux-gnu`, osobny manifest `VK_DRIVER_FILES` dla 32 bitów, zgodność protokołu/layoutów wskaźników (u64 w protokole, ale `usize` w kodzie ICD). Pomiar: Tomb Raider 2013 natywnie 198 FPS. · Status: do zrobienia.

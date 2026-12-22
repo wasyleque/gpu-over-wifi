@@ -155,6 +155,7 @@ All numbers are from single lab runs, not statistics: treat them as orders of ma
 
 | Date | Client | Result | What changed / what limits it |
 |---|---|---|---|
+| 2026-12-22 (through the ICD) | same desktop | **does not start** | `TombRaider.exe` is a 32-bit executable: DXVK's 32-bit Vulkan loader cannot see our 64-bit ICD (`DxvkInstance::createInstance: Failed to create Vulkan instance`). Needs a 32-bit (i686) build of `libgpu_icd` and its manifest; the same applies to every 32-bit game |
 | 2026-12-22 (native reference) | Ryzen 5 1600X desktop, native GTX 1080 Ti | **198.0 FPS average** (min 116.6, max 254.0) | screenshot of the built-in statistics; not yet measured through the ICD |
 
 ### Shadow of the Tomb Raider (Epic, Proton, DirectX 12 -> vkd3d-proton, built-in benchmark, Full HD, high)
