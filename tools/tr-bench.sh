@@ -31,7 +31,7 @@ done
 echo "gra wystartowała po $(( $(date +%s) - s0 )) s; czekam $menu_wait s na menu"
 sleep "$menu_wait"
 # pełny ekran Hyprlanda (jak ręczne Super+F) i nawigacja klawiszami do benchmarka
-r "$hypr; hyprctl dispatch fullscreen 0 >/dev/null 2>&1; sleep 3; for i in 1 2 3 4 5 6 7; do wtype -P Down -s 250 -p Down; sleep 1.2; done; sleep 2; wtype -P Return -s 600 -p Return"
+r "$hypr; hyprctl dispatch \"hl.dsp.window.fullscreen({ mode = 0 })\" >/dev/null 2>&1; sleep 3; for i in 1 2 3 4 5 6 7; do wtype -P Down -s 250 -p Down; sleep 1.2; done; sleep 2; wtype -P Return -s 600 -p Return"
 echo "wysłano 7x Down + Enter; czekam na wyniki"
 sleep 60
 if [ "$(r "d=\"$docs\"; find \"\$d\" -maxdepth 1 -name '*_DESKTOP_20*.txt' ! -name '*frametimes*' -newermt @$t0 | wc -l")" -eq 0 ]; then
