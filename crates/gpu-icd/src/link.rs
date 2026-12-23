@@ -629,7 +629,7 @@ fn mem_frame(seq: u16, memory: u64, offset: u64, raw: Vec<u8>) -> Result<Vec<u8>
             let n = c.len() as u64;
             WIRE_TOTAL.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
             *WIRE_BY_MEM.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(memory).or_insert(0) += n;
-            let frame = Frame::new(0, flags::CRC, seq, 0, Request::MemWriteZstdDict { memory, offset, raw_len, dict_id, data: c }.encode()).map_err(ClientError::Frame)?;
+            let frame = Frame::new(0, frame_crc(), seq, 0, Request::MemWriteZstdDict { memory, offset, raw_len, dict_id, data: c }.encode()).map_err(ClientError::Frame)?;
             return Ok(frame.encode());
         }
     }
@@ -659,7 +659,7 @@ fn mem_frame(seq: u16, memory: u64, offset: u64, raw: Vec<u8>) -> Result<Vec<u8>
     };
     WIRE_TOTAL.fetch_add(wire, std::sync::atomic::Ordering::Relaxed);
     *WIRE_BY_MEM.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(memory).or_insert(0) += wire;
-    let frame = Frame::new(0, flags::CRC, seq, 0, req.encode()).map_err(ClientError::Frame)?;
+    let frame = Frame::new(0, frame_crc(), seq, 0, req.encode()).map_err(ClientError::Frame)?;
     Ok(frame.encode())
 }
 
@@ -670,17 +670,39 @@ fn mem_pfx() -> bool {
     mem_zstd() && *REST.get_or_init(|| mem_dict().is_none() && std::env::var_os("GPU_ICD_NO_PFX").is_none() && std::env::var_os("GPU_ICD_RUNS").is_none())
 }
 
+
+/// Flaga sumy kontrolnej ramek wysyłanych przez klienta. `GPU_ICD_NO_FRAME_CRC=1` ją pomija: TCP chroni dane na łączu, a CRC32C całej ramki kosztuje procesor klienta
+/// (zapisy pamięci z prefiksem i tak niosą własną sumę `raw_crc`). Odbiorca sprawdza CRC tylko, gdy flaga jest ustawiona.
+fn frame_crc() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var("GPU_ICD_NO_FRAME_CRC").is_ok_and(|v| v == "1") { 0 } else { flags::CRC })
+}
+
+thread_local! {
+    /// Jeden kontekst kompresji zstd na wątek: `CCtx::create()` przy każdej ramce alokował i zwalniał ok. 1-2 MB struktur wewnętrznych (mmap/munmap, błędy stron).
+    static CCTX: std::cell::RefCell<Option<zstd::zstd_safe::CCtx<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Kompresja zstd z prefiksem (poprzednia treść zakresu jako słownik) na trwałym kontekście wątku; wynik identyczny jak ze świeżym kontekstem.
+fn zstd_pfx_compress(raw: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    CCTX.with(|c| {
+        let mut g = c.borrow_mut();
+        let cctx = g.get_or_insert_with(zstd::zstd_safe::CCtx::create);
+        let mut out: Vec<u8> = Vec::with_capacity(zstd::zstd_safe::compress_bound(raw.len()));
+        // SAFETY: prefiks jest używany wyłącznie w `compress2` poniżej; zaraz potem `reset(SessionOnly)` zrywa odwołanie, więc kontekst nie trzyma wskaźnika na zwolnioną pamięć.
+        let p: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(prefix) };
+        let ok = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(zstd_level())).is_ok() && cctx.ref_prefix(p).is_ok() && cctx.compress2(&mut out, raw).is_ok();
+        let _ = cctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly);
+        ok.then_some(out)
+    })
+}
+
 /// Zapis pamięci jako ramka `MemWriteZstdPfx` (zstd z prefiksem = poprzednia treść zakresu), a gdy to nie daje 10% oszczędności, jako surowy
 /// `MemWrite` (serwer i tak kopiuje go do swojego lustra). Obie strony zawsze mają to samo lustro, bo powstaje z tego samego ciągu zapisów.
 fn mem_frame_pfx(seq: u16, memory: u64, offset: u64, raw: Vec<u8>, prefix: Vec<u8>) -> Result<Vec<u8>, ClientError> {
     let raw_len = raw.len() as u32;
     let packed = (raw.len() >= 4096)
-        .then(|| {
-            let mut cctx = zstd::zstd_safe::CCtx::create();
-            let mut out: Vec<u8> = Vec::with_capacity(zstd::zstd_safe::compress_bound(raw.len()));
-            let ok = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(zstd_level())).is_ok() && cctx.ref_prefix(&prefix).is_ok();
-            (ok && cctx.compress2(&mut out, &raw).is_ok()).then_some(out)
-        })
+        .then(|| zstd_pfx_compress(&raw, &prefix))
         .flatten()
         .filter(|c| c.len() * 10 <= raw.len() * 9);
     let (req, wire) = match packed {
@@ -695,7 +717,7 @@ fn mem_frame_pfx(seq: u16, memory: u64, offset: u64, raw: Vec<u8>, prefix: Vec<u
     };
     WIRE_TOTAL.fetch_add(wire, std::sync::atomic::Ordering::Relaxed);
     *WIRE_BY_MEM.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(memory).or_insert(0) += wire;
-    let frame = Frame::new(0, flags::CRC, seq, 0, req.encode()).map_err(ClientError::Frame)?;
+    let frame = Frame::new(0, frame_crc(), seq, 0, req.encode()).map_err(ClientError::Frame)?;
     Ok(frame.encode())
 }
 
@@ -703,12 +725,7 @@ fn mem_frame_pfx(seq: u16, memory: u64, offset: u64, raw: Vec<u8>, prefix: Vec<u
 fn runs_pfx_frame(seq: u16, memory: u64, runs: Vec<(u64, u32)>, raw: Vec<u8>, prefix: Vec<u8>) -> Result<Vec<u8>, ClientError> {
     let raw_len = raw.len() as u32;
     let packed = (raw.len() >= 4096)
-        .then(|| {
-            let mut cctx = zstd::zstd_safe::CCtx::create();
-            let mut out: Vec<u8> = Vec::with_capacity(zstd::zstd_safe::compress_bound(raw.len()));
-            let ok = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(zstd_level())).is_ok() && cctx.ref_prefix(&prefix).is_ok();
-            (ok && cctx.compress2(&mut out, &raw).is_ok()).then_some(out)
-        })
+        .then(|| zstd_pfx_compress(&raw, &prefix))
         .flatten()
         .filter(|c| c.len() * 10 <= raw.len() * 9);
     let raw_crc = gpu_proto::frame::crc32c(&raw);
@@ -720,7 +737,7 @@ fn runs_pfx_frame(seq: u16, memory: u64, runs: Vec<(u64, u32)>, raw: Vec<u8>, pr
     WIRE_TOTAL.fetch_add(wire, std::sync::atomic::Ordering::Relaxed);
     *WIRE_BY_MEM.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(memory).or_insert(0) += wire;
     let req = Request::MemWriteRunsPfx { memory, runs, raw_len, raw_crc, packed: is_packed, data };
-    let frame = Frame::new(0, flags::CRC, seq, 0, req.encode()).map_err(ClientError::Frame)?;
+    let frame = Frame::new(0, frame_crc(), seq, 0, req.encode()).map_err(ClientError::Frame)?;
     Ok(frame.encode())
 }
 
@@ -731,7 +748,7 @@ fn runs_frame(seq: u16, memory: u64, runs: Vec<(u64, u32)>, pages: Vec<(u32, u64
     WIRE_TOTAL.fetch_add(wire, std::sync::atomic::Ordering::Relaxed);
     *WIRE_BY_MEM.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(memory).or_insert(0) += wire;
     let req = Request::MemWriteRuns { memory, runs, pages, raw_len: raw.len() as u32, data };
-    let frame = Frame::new(0, flags::CRC, seq, 0, req.encode()).map_err(ClientError::Frame)?;
+    let frame = Frame::new(0, frame_crc(), seq, 0, req.encode()).map_err(ClientError::Frame)?;
     Ok(frame.encode())
 }
 
@@ -962,7 +979,7 @@ const READ_DEP_MAX_AGE: u64 = 40000;
             self.last_sync = self.seq;
             self.last_sync_n = self.n_frames;
         }
-        let frame = Frame::new(0, flags::CRC, self.seq, 0, req.encode()).map_err(ClientError::Frame)?;
+        let frame = Frame::new(0, frame_crc(), self.seq, 0, req.encode()).map_err(ClientError::Frame)?;
         out.extend_from_slice(&frame.encode());
         Ok(())
     }

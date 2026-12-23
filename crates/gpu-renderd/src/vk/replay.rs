@@ -294,6 +294,24 @@ fn pcache_file() -> std::path::PathBuf {
 
 static PCACHE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+thread_local! {
+    /// Jeden kontekst dekompresji zstd na wątek (świeży `DCtx::create()` przy każdej ramce alokował i zwalniał ok. 1 MB struktur wewnętrznych).
+    static DCTX: std::cell::RefCell<Option<zstd::zstd_safe::DCtx<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Rozpakowanie zstd z prefiksem (treść lustra jako słownik) na trwałym kontekście wątku; pojemność `raw` ogranicza rozmiar wyniku.
+fn zstd_pfx_decompress(prefix: &[u8], data: &[u8], raw: &mut Vec<u8>) -> bool {
+    DCTX.with(|c| {
+        let mut g = c.borrow_mut();
+        let dctx = g.get_or_insert_with(zstd::zstd_safe::DCtx::create);
+        // SAFETY: prefiks jest używany tylko w `decompress` poniżej; `reset(SessionOnly)` zaraz potem zrywa odwołanie.
+        let p: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(prefix) };
+        let ok = dctx.ref_prefix(p).is_ok() && dctx.decompress(raw, data).is_ok();
+        let _ = dctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly);
+        ok
+    })
+}
+
 pub struct Replayer {
     lib: Arc<LibVulkan>,
     pub registry: Registry,
@@ -920,8 +938,7 @@ impl Replayer {
                 prefix.extend_from_slice(&mirror[o as usize..o as usize + l as usize]);
             }
             let mut raw: Vec<u8> = Vec::with_capacity(raw_len as usize);
-            let mut dctx = zstd::zstd_safe::DCtx::create();
-            if dctx.ref_prefix(&prefix).is_err() || dctx.decompress(&mut raw, data).is_err() {
+            if !zstd_pfx_decompress(&prefix, data, &mut raw) {
                 eprintln!("gpu-renderd: runs-pfx: rozpakowanie nieudane (pamięć {memory:#x}, {} fragmentów, raw_len {raw_len}, data {} B)", runs.len(), data.len());
                 return Err(ERR_UNKNOWN);
             }
@@ -961,9 +978,8 @@ impl Replayer {
             let mirror = self.mirror.entry(memory).or_insert_with(|| vec![0u8; e.size as usize]);
             let prefix = &mirror[offset as usize..end as usize];
             let mut raw: Vec<u8> = Vec::with_capacity(raw_len as usize);
-            let mut dctx = zstd::zstd_safe::DCtx::create();
             // Pojemność wyjścia ogranicza rozpakowanie (bomba dekompresyjna niemożliwa).
-            if dctx.ref_prefix(prefix).is_err() || dctx.decompress(&mut raw, data).is_err() || raw.len() != raw_len as usize || gpu_proto::frame::crc32c(&raw) != raw_crc {
+            if !zstd_pfx_decompress(prefix, data, &mut raw) || raw.len() != raw_len as usize || gpu_proto::frame::crc32c(&raw) != raw_crc {
                 return Err(ERR_UNKNOWN);
             }
             raw
