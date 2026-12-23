@@ -1866,6 +1866,10 @@ fn fill_slots(params: &[gpu_proto::meta::MemberMeta], ints: &[u64; 14], floats: 
     }
 }
 
+// Czas i liczba kodowań w szybkiej ścieżce `vkCmd*` (tylko przy `GPU_ICD_STATS=periodic`; zegar kosztuje, więc liczby są górną granicą).
+static FAST_ENC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAST_ENC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Koduje polecenie do bufora tego wątku bez blokady. `false` = nie obsłużono (idzie zwykłą ścieżką).
 ///
 /// # Safety
@@ -1901,11 +1905,16 @@ unsafe fn fast_record(op: u16, cmd: &gpu_proto::meta::CommandMeta, ints: &[u64; 
         }
         _ => {}
     }
+    let t_enc = flags().periodic.then(std::time::Instant::now);
     let mut e = Encoder::new();
     if encode_command(op, slots.as_ptr() as *const u8, &mut e, &IcdCtx).is_err() {
         return false; // błąd zgłosi zwykła ścieżka (z komunikatem w logu)
     }
     let bytes = e.finish();
+    if let Some(t) = t_enc {
+        FAST_ENC_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        FAST_ENC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // Pierwszy parametr każdego `vkCmd*` to bufor poleceń: wskaźnik na nasz `DispObj`.
     let cb = slots[0] as *const DispObj;
     if cb.is_null() {
@@ -2448,6 +2457,7 @@ fn periodic_stats(stats: &Stats) {
             eprintln!("[gpu-icd] rozbicie skanu: take_dirty_all {:.0} ms (w tym ioctl PAGEMAP_SCAN {:.0} ms w {} wywołaniach, {:.0} µs/wywołanie), przetwarzanie pamięci {:.0} ms w {} wejściach ({:.0} µs/wejście)",
                 stats.t_scan_bulk_ns as f64 / 1e6, io_ns as f64 / 1e6, io_n, io_ns as f64 / 1e3 / io_n.max(1) as f64,
                 stats.t_scan_mem_ns as f64 / 1e6, stats.scan_mem_n, stats.t_scan_mem_ns as f64 / 1e3 / stats.scan_mem_n.max(1) as f64);
+            eprintln!("[gpu-icd] kodowanie vkCmd* (szybka ścieżka): {} poleceń, {:.0} ms łącznie, {:.2} µs/polecenie", FAST_ENC_N.load(Relaxed), FAST_ENC_NS.load(Relaxed) as f64 / 1e6, FAST_ENC_NS.load(Relaxed) as f64 / 1e3 / FAST_ENC_N.load(Relaxed).max(1) as f64);
             eprintln!("[gpu-icd] ioctl PAGEMAP_SCAN: średnio {:.1} KiB zakresu i {:.2} regionów na wywołanie", crate::memtrack::IOCTL_BYTES.load(Relaxed) as f64 / 1024.0 / io_n.max(1) as f64, crate::memtrack::IOCTL_REGIONS.load(Relaxed) as f64 / io_n.max(1) as f64);
         }
         {
