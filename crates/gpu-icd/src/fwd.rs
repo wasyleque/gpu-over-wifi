@@ -2577,7 +2577,25 @@ unsafe fn pipeline_infos_have_flag(slots: &[u64], count_slot: usize, ptr_slot: u
     if ptr == 0 || count > 4096 {
         return false;
     }
-    (0..count as usize).any(|i| std::ptr::read_unaligned((ptr as *const u8).add(i * size + 16) as *const u32) & PIPELINE_FAIL_ON_COMPILE_REQUIRED != 0)
+    (0..count as usize).any(|i| {
+        let base = (ptr as *const u8).add(i * size);
+        if std::ptr::read_unaligned(base.add(16) as *const u32) & PIPELINE_FAIL_ON_COMPILE_REQUIRED != 0 {
+            return true;
+        }
+        // VK_KHR_maintenance5: flagi mogą siedzieć w `VkPipelineCreateFlags2CreateInfo` (sType 1000470005, flags u64 @16) w łańcuchu pNext (vkd3d-proton tak robi,
+        // gdy sterownik ogłasza maintenance5); wtedy pole `flags` jest zerem i samo `flags` nie wystarcza.
+        let mut next = std::ptr::read_unaligned(base.add(8) as *const *const u8);
+        for _ in 0..32 {
+            if next.is_null() {
+                break;
+            }
+            if std::ptr::read_unaligned(next as *const u32) == 1_000_470_005 && std::ptr::read_unaligned(next.add(16) as *const u64) & PIPELINE_FAIL_ON_COMPILE_REQUIRED as u64 != 0 {
+                return true;
+            }
+            next = std::ptr::read_unaligned(next.add(8) as *const *const u8);
+        }
+        false
+    })
 }
 
 /// Pamięci do tego rozmiaru zawsze odświeżamy po oczekiwaniu (tanie, a aplikacja może czytać wynik z dowolnego typu).
