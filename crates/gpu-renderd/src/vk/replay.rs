@@ -279,6 +279,21 @@ pub fn cmd_times_report() -> String {
     format!("dekodowanie {} ms; {}", t.decode_ns / 1_000_000, top.join("; "))
 }
 
+
+/// `GPU_RENDERD_PIPELINE_CACHE=1`: pamięć podręczna potoków przeżywa restarty gry i serwera. ICD nie zwraca grze danych z `vkGetPipelineCacheData`
+/// (zależą od sterownika), więc gra zaczyna z pustą pamięcią i kompiluje wszystkie potoki od nowa; sterownik NVIDII na tym serwerze nie zapisuje też własnego cache na dysku.
+fn pcache_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("GPU_RENDERD_PIPELINE_CACHE").is_ok_and(|v| v == "1"))
+}
+
+fn pcache_file() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache"))).unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("gpu-renderd").join("pipeline-cache.bin")
+}
+
+static PCACHE_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct Replayer {
     lib: Arc<LibVulkan>,
     pub registry: Registry,
@@ -306,6 +321,9 @@ pub struct Replayer {
     scratch: Vec<u8>,
     /// Odczyt pamięci przez kopię GPU (patrz `copy`).
     copy: copy::GpuCopy,
+    /// Trwała pamięć podręczna potoków (`GPU_RENDERD_PIPELINE_CACHE=1`): (urządzenie, pamięć podręczna, ostatni zapis) i dane początkowe podane sterownikowi.
+    pcache: Option<(u64, u64, std::time::Instant)>,
+    pcache_blob: Vec<u8>,
 }
 
 // SAFETY: wskaźniki to uchwyty i adresy odwzorowań sterownika używane wyłącznie przez wątek sesji.
@@ -387,7 +405,70 @@ fn code(e: CodecError) -> i32 {
 
 impl Replayer {
     pub fn new(lib: Arc<LibVulkan>) -> Replayer {
-        Replayer { lib, registry: Registry::new(), instance: std::ptr::null_mut(), fns: HashMap::new(), maps: HashMap::new(), read_view: None, mirror: HashMap::new(), pages: HashMap::new(), last_ret: 0, last_name: "", pool_desc: HashMap::new(), pool_sets: HashMap::new(), failed_allocs: 0, scratch: Vec::new(), copy: Default::default() }
+        Replayer { lib, registry: Registry::new(), instance: std::ptr::null_mut(), fns: HashMap::new(), maps: HashMap::new(), read_view: None, mirror: HashMap::new(), pages: HashMap::new(), last_ret: 0, last_name: "", pool_desc: HashMap::new(), pool_sets: HashMap::new(), failed_allocs: 0, scratch: Vec::new(), copy: Default::default(), pcache: None, pcache_blob: Vec::new() }
+    }
+
+
+
+    /// Własna pamięć podręczna potoków serwera dla urządzenia `dev` (gra nie tworzy własnej: vkd3d-proton podaje VK_NULL_HANDLE), wczytana z dysku.
+    fn ensure_pcache(&mut self, dev: u64) -> u64 {
+        if let Some((d, c, _)) = self.pcache {
+            if d == dev {
+                return c;
+            }
+        }
+        let Ok(f) = self.func_by_name("vkCreatePipelineCache") else { return 0 };
+        let blob = {
+            let _g = PCACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::read(pcache_file()).ok().filter(|b| !b.is_empty() && b.len() < (1 << 30)).unwrap_or_default()
+        };
+        self.pcache_blob = blob;
+        // VkPipelineCacheCreateInfo: sType=17 @0, pNext @8, flags @16, initialDataSize @24, pInitialData @32 (40 B).
+        let mut info = [0u64; 5];
+        info[0] = 17;
+        info[3] = self.pcache_blob.len() as u64;
+        info[4] = if self.pcache_blob.is_empty() { 0 } else { self.pcache_blob.as_ptr() as u64 };
+        let mut handle: u64 = 0;
+        // SAFETY: `f` to vkCreatePipelineCache(device, pCreateInfo, pAllocator, pPipelineCache); struktura i uchwyt żyją przez czas wywołania.
+        let r = unsafe { call_thunk(f, &[dev, info.as_ptr() as u64, 0, &mut handle as *mut u64 as u64], &[]) };
+        if r.map(|r| r as u32 as i32) != Some(0) || handle == 0 {
+            return 0;
+        }
+        eprintln!("gpu-renderd: pamięć podręczna potoków serwera utworzona (z dysku {} B)", self.pcache_blob.len());
+        self.pcache = Some((dev, handle, std::time::Instant::now()));
+        handle
+    }
+
+    /// Zapisuje dane pamięci podręcznej potoków do pliku (zapis atomowy; plik wspólny dla wszystkich gier, sterownik sam odrzuca dane innej wersji).
+    fn save_pcache(&mut self) {
+        let Some((dev, cache, _)) = self.pcache else { return };
+        let Ok(f) = self.func_by_name("vkGetPipelineCacheData") else { return };
+        let mut size: usize = 0;
+        // SAFETY: `f` to vkGetPipelineCacheData; parametry (urządzenie, cache, wskaźnik rozmiaru, bufor) zgodne z deklaracją.
+        let ok = unsafe { call_thunk(f, &[dev, cache, &mut size as *mut usize as u64, 0], &[]) };
+        if ok.map(|r| r as u32 as i32) != Some(0) || size == 0 || size > (1 << 30) {
+            return;
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: bufor ma `size` bajtów.
+        let ok = unsafe { call_thunk(f, &[dev, cache, &mut size as *mut usize as u64, buf.as_mut_ptr() as u64], &[]) };
+        if ok.map(|r| r as u32 as i32).is_none_or(|r| r < 0) {
+            return;
+        }
+        buf.truncate(size);
+        eprintln!("gpu-renderd: zapis pamięci podręcznej potoków: {size} B");
+        let _g = PCACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+        let path = pcache_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        if let Some(c) = self.pcache.as_mut() {
+            c.2 = std::time::Instant::now();
+        }
     }
 
     pub fn registered_handles(&self) -> usize {
@@ -589,6 +670,39 @@ impl Replayer {
         }
         // SAFETY: `f` to funkcja Vulkana o nazwie polecenia, a parametry odpowiadają jego deklaracji (metadane z vk.xml).
         let t0 = trace_on().then(std::time::Instant::now);
+        let mut ints = ints;
+        if pcache_enabled() && matches!(cmd.name, "vkCreateGraphicsPipelines" | "vkCreateComputePipelines") && ints.len() >= 2 && ints[1] == 0 {
+            let c = self.ensure_pcache(ints[0]);
+            if c != 0 {
+                ints[1] = c;
+            }
+        }
+        if pcache_enabled() {
+            if cmd.name == "vkCreatePipelineCache" && ints.len() >= 4 && ints[1] != 0 {
+                // VkPipelineCacheCreateInfo: flags @16, initialDataSize @24, pInitialData @32. Gra zaczyna z pustym cache: podajemy dane z dysku.
+                let info = ints[1] as *mut u8;
+                // SAFETY: parametr 1 to zdekodowana struktura w arenie (48 B).
+                unsafe {
+                    if std::ptr::read_unaligned(info.add(24) as *const usize) == 0 {
+                        let _g = PCACHE_IO.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(b) = std::fs::read(pcache_file()) {
+                            if !b.is_empty() && b.len() < (1 << 30) {
+                                self.pcache_blob = b;
+                                std::ptr::write_unaligned(info.add(24) as *mut usize, self.pcache_blob.len());
+                                std::ptr::write_unaligned(info.add(32) as *mut u64, self.pcache_blob.as_ptr() as u64);
+                            }
+                        }
+                    }
+                }
+            } else if cmd.name == "vkDestroyDevice" && self.pcache.is_some_and(|c| c.0 == ints[0]) {
+                // Przed zniszczeniem urządzenia zapisujemy dane i porzucamy własną pamięć podręczną (jej uchwyt przestaje być ważny razem z urządzeniem).
+                self.save_pcache();
+                self.pcache = None;
+            } else if cmd.name == "vkDestroyPipelineCache" && ints.len() >= 2 && self.pcache.is_some_and(|c| c.1 == ints[1]) {
+                self.save_pcache();
+                self.pcache = None;
+            }
+        }
         let lifecycle = matches!(cmd.name, "vkCreateDevice" | "vkDestroyDevice");
         let mut life_guard = lifecycle.then(|| lifecycle_lock(cmd.name == "vkCreateDevice")).flatten();
         let rax = unsafe { call_thunk(f, &ints, &floats) };
@@ -607,6 +721,18 @@ impl Replayer {
         }
         self.last_ret = rax;
         let result = if cmd.ret == Ret::VkResult { rax as u32 as i32 } else { 0 };
+        if pcache_enabled() && result >= 0 {
+            if cmd.name == "vkCreatePipelineCache" && ints.len() >= 4 && ints[3] != 0 {
+                // SAFETY: parametr 3 to wskaźnik wyjściowy na uchwyt, który sterownik właśnie wpisał.
+                let real = unsafe { std::ptr::read_unaligned(ints[3] as *const u64) };
+                if real != 0 {
+                    eprintln!("gpu-renderd: pamięć podręczna potoków utworzona (dane początkowe z dysku: {} B)", self.pcache_blob.len());
+                    self.pcache = Some((ints[0], real, std::time::Instant::now()));
+                }
+            } else if matches!(cmd.name, "vkCreateGraphicsPipelines" | "vkCreateComputePipelines") && self.pcache.is_some_and(|c| c.2.elapsed().as_secs() >= 60) {
+                self.save_pcache();
+            }
+        }
         if result >= 0 && cmd.name == "vkCreateDescriptorPool" {
             // SAFETY: parametr 1 to zdekodowana struktura w arenie, parametr 3 wskaźnik na uchwyt, który sterownik właśnie wpisał.
             unsafe {
