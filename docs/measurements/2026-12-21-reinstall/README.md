@@ -158,4 +158,5 @@ Checked so far:
 - agy was right that my `GPU_ICD_RAW_BELOW=64` ROTTR test was a no-op: `link_has_headroom()` is only called in `mem_frame` (link.rs:627/636), not in the default prefix paths `mem_frame_pfx`/`runs_pfx_frame`. The 47.8 FPS says nothing about raw writes. Redo with `GPU_ICD_NO_PFX=1 GPU_ICD_RAW_BELOW=64` (+stats to confirm).
 - agy's re-reading of dxvk-cs: ICD+libc+kernel = ~71 % of the thread (9.4 of 13.3 % samples), not ~10 %; I earlier compared only the codec symbols. Fair; the ICD costs the recording thread most of its time, but it is spread out.
 - `VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_buffer` on Cyberpunk (never tried before): the benchmark did not finish within 560 s (game ran, no result; inconclusive, not a rejection). Key removed.
+- ROTTR `GPU_ICD_NO_PFX=1 GPU_ICD_RAW_BELOW=64` (+stats, 00:07): **35.8 FPS** (49.2 / 16.2 / 12.6) vs 47 default: **-24 %**, clearly worse. Dropping the mirror prefix and compression sends far more bytes (link-bound in the heavy scenes), so compression on the frame threads is paying for itself. Compression is not the limiter; keys removed.
 
