@@ -17,7 +17,11 @@ use crate::{with_local, InstState, InstanceObj, CURRENT};
 
 const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
 const VK_ERROR_OUT_OF_DATE: i32 = -1_000_001_004;
-const IMAGES: usize = 3;
+/// Liczba obrazów wirtualnego swapchaina: co najmniej 3, a gdy aplikacja dostała od nas większe `minImageCount` (`GPU_ICD_SWAPCHAIN_IMAGES`), tyle ile ogłosiliśmy
+/// (wcześniej zawsze 3, więc wartość 4+ kończyła się niezgodnością liczby obrazów i grą bez wyniku).
+fn image_count() -> usize {
+    (crate::wsi::swapchain_images() as usize).max(3)
+}
 const LAYOUT_PRESENT_SRC: u32 = 1_000_001_002;
 const LAYOUT_TRANSFER_SRC: u32 = 6;
 const WHOLE: u64 = u64::MAX;
@@ -116,7 +120,7 @@ unsafe fn create_inner(st: &mut InstState, dev: u64, info: *const u8) -> Result<
     let props = remote_pdev_props(st, dev).ok_or(VK_ERROR_INITIALIZATION_FAILED)?;
 
     let mut images = Vec::new();
-    for _ in 0..IMAGES {
+    for _ in 0..image_count() {
         let mut ici = S::new("VkImageCreateInfo");
         ici.u32("imageType", 1).u32("format", format).u32o("extent", 0, w).u32o("extent", 4, h).u32o("extent", 8, 1);
         ici.u32("mipLevels", 1).u32("arrayLayers", 1).u32("samples", 1).u32("usage", usage | 0x1);
@@ -147,8 +151,8 @@ unsafe fn create_inner(st: &mut InstState, dev: u64, info: *const u8) -> Result<
         return Err(VK_ERROR_INITIALIZATION_FAILED);
     }
     let mut cai = S::new("VkCommandBufferAllocateInfo");
-    cai.u64("commandPool", pool).u32("commandBufferCount", IMAGES as u32);
-    let mut cbs = vec![0u64; IMAGES];
+    cai.u64("commandPool", pool).u32("commandBufferCount", image_count() as u32);
+    let mut cbs = vec![0u64; image_count()];
     if exec_named(st, "vkAllocateCommandBuffers", &mut [dev, cai.p(), cbs.as_mut_ptr() as u64]) < 0 {
         return Err(VK_ERROR_INITIALIZATION_FAILED);
     }
