@@ -185,9 +185,9 @@ Agy (`agy-gap.md`) zaproponował ranking; trzy pierwsze testy wykonane istnieją
 | Test | Hipoteza | FPS |
 |---|---|---|
 | `GPU_ICD_TUNER=0 HOTPUSH=1 DIAG_WAITDELAY_US=5000` | plateau 34 FPS to artefakt tunera; `vkWaitSemaphores` na ścieżce krytycznej | **34,5** (to samo plateau co z tunerem: 33,8) |
-| `TUNER=0 HOTPUSH=0 LAZY_FAKE=1` | górna granica: brak czekań i leniwych pobrań | **37,8** (nie lepiej) |
-| `NICE_SPINNERS=19` | kontencja planisty (11 spinujących `redDispatcher*`) | **37,4** |
-| `NICE_SPINNERS=20` (SCHED_IDLE) | j.w. | **36,8** |
+| `TUNER=0 HOTPUSH=0 LAZY_FAKE=1` | górna granica: brak czekań i leniwych pobrań | ~~37,8~~ (zanieczyszczony: zostały `WAITDELAY=5000`) → **czysto: 31,8** (gorzej) |
+| `NICE_SPINNERS=19` | kontencja planisty (11 spinujących `redDispatcher*`) | ~~37,4~~ (zanieczyszczony) → **czysto: 38,1** (neutralnie) |
+| `NICE_SPINNERS=20` (SCHED_IDLE) | j.w. | ~~36,8~~ (zanieczyszczony, nie powtórzony) |
 
 Wniosek: hipotezy #1 (seryjne czekanie na fence'y/leniwe pobrania) i #3 (planista) obalone pomiarem; plateau 34 FPS nie jest artefaktem tunera. Zostają #2 (błędy stron UFFD_WP, 23× więcej niż natywnie) i #4 (ścieżka wideo; 720p vs 1080p nie zmienia FPS, więc mało prawdopodobna).
 Uwaga: w trakcie pulpit klienta restartował się samoczynnie (lawina PCIe AER z karty Realtek 04:00.0, ślad w journalu bootu -1); po ustabilizowaniu testy powtórzono.
@@ -200,3 +200,5 @@ Skrypt `perfoff.sh` na pulpicie (zdarzenie programowe zamiast tracepointów; `pe
 - **Zero** przełączeń w `handle_userfault`, `rwsem_*`, `down_read`, `mmap_lock`, `do_user_addr_fault`. Hipoteza agy #2 (wątki gry śpią na blokadzie pamięci przez UFFD_WP/MADV_DONTNEED) **obalona**.
 - Błędy stron (`page-faults`, 218 tys./8 s ≈ 27 tys./s) w >95% w `redDispatcher*` pod jednym adresem w kodzie gry (0x143ac9373), nie w ICD.
 - Statystyki ICD: obiegi po sieci/46 s: WaitSemaphores 302 tys., GetDescriptorEXT 41,7 tys., reszta <4 tys.; blokujące wątki `vkd3d_fence` ~11–14 ms/oczekiwanie.
+
+**Korekta (ten sam dzień): `tools/cp-bench.sh` zostawiał ustawione klucze w konfiguracji gry**, więc przebiegi `lazyfake`, `nice19`, `nice20` i pierwszy profil `offcpu` miały nałożone wcześniejsze ustawienia (`WAITDELAY=5000`, `TUNER=0`, `HOTPUSH=0`, `LAZY_FAKE=1`) i są nieważne (przekreślone wyżej). Poprawka: skrypt po przebiegu (także przerwanym) usuwa klucze, które ustawił. Przebiegi czyste: `nice19-clean` 38,1; `lazyfake-clean` 31,8; `offcpu-clean` 38,0. Czysty profil przełączeń (`offcpu-clean`) daje ten sam wniosek co poprzedni: 0 przełączeń w `handle_userfault`/`rwsem`/`mmap_lock`; błędy stron w `redDispatcher*` pod jednym adresem w grze. `tuner0-wd5000` (34,5) był czysty.

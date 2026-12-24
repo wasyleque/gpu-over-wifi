@@ -42,6 +42,9 @@ walk(d); p.write_text(json.dumps(d, indent=4))
 PY"
 fi
 [ $# -gt 0 ] && r "cd ~/gpu-hub-client && python3 envset.py game=$gid $*" | tail -1
+# Po przebiegu (także przy przerwaniu) usuń klucze ustawione tym wywołaniem, żeby nie zanieczyszczały kolejnych pomiarów.
+cleanup_keys() { local k rm=""; for a in "$@"; do k="${a#-}"; k="${k%%=*}"; rm="$rm -$k"; done; [ -n "$rm" ] && r "cd ~/gpu-hub-client && python3 envset.py game=$gid $rm" >/dev/null 2>&1; }
+if [ $# -gt 0 ]; then ARGS=("$@"); trap 'cleanup_keys "${ARGS[@]}"' EXIT; fi
 before=$(r "ls '$res' 2>/dev/null | sort | tail -1" || true)
 r 'cd ~/gpu-hub-client && mv -f icd-cp2077.log icd-cp2077.last.log 2>/dev/null; true'
 
