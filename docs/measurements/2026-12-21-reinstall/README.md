@@ -177,3 +177,17 @@ Checked so far:
 - **Decisive upper bound for descriptor tokens** (`GPU_ICD_DIAG_FAKE_DESC=2`: every image descriptor query is answered locally with the last real reply of the same size: valid GPU index, wrong texture, zero round trips for images): Cyberpunk **41.6 and 41.6 FPS** vs 39-40 baseline = **+4-6 %**. The earlier all-zero variant (=1) gave 27.8 and was misleading. Even removing 100 % of the image-descriptor round trips (all ~4.5 per frame, the biggest synchronous item) gains only ~5 %, so a multi-day token implementation is **not justified**; agy's own criterion for his test T1 (<45 FPS: the main brake is elsewhere) applies.
 - The v2 protocol design (agy: `agy-v2.md`, local Qwen: weaker, generic) predicts 65-75 FPS from removing ~12 ms/frame of descriptor round trips; this measurement contradicts that premise for Cyberpunk. The rest of the 14 ms/frame gap between native (11.4 ms) and remote (25.6 ms) is still unaccounted for.
 
+
+## Day 4 (cont. 2) — test hipotez agy o brakujących ~14 ms/klatkę (Cyberpunk, 2026-12-24)
+
+Agy (`agy-gap.md`) zaproponował ranking; trzy pierwsze testy wykonane istniejącymi flagami. Baza: 39–40 FPS.
+
+| Test | Hipoteza | FPS |
+|---|---|---|
+| `GPU_ICD_TUNER=0 HOTPUSH=1 DIAG_WAITDELAY_US=5000` | plateau 34 FPS to artefakt tunera; `vkWaitSemaphores` na ścieżce krytycznej | **34,5** (to samo plateau co z tunerem: 33,8) |
+| `TUNER=0 HOTPUSH=0 LAZY_FAKE=1` | górna granica: brak czekań i leniwych pobrań | **37,8** (nie lepiej) |
+| `NICE_SPINNERS=19` | kontencja planisty (11 spinujących `redDispatcher*`) | **37,4** |
+| `NICE_SPINNERS=20` (SCHED_IDLE) | j.w. | **36,8** |
+
+Wniosek: hipotezy #1 (seryjne czekanie na fence'y/leniwe pobrania) i #3 (planista) obalone pomiarem; plateau 34 FPS nie jest artefaktem tunera. Zostają #2 (błędy stron UFFD_WP, 23× więcej niż natywnie) i #4 (ścieżka wideo; 720p vs 1080p nie zmienia FPS, więc mało prawdopodobna).
+Uwaga: w trakcie pulpit klienta restartował się samoczynnie (lawina PCIe AER z karty Realtek 04:00.0, ślad w journalu bootu -1); po ustabilizowaniu testy powtórzono.
