@@ -1232,7 +1232,13 @@ unsafe fn desc_cache_hit(key: &[u8], out: u64, size: u64) -> bool {
     }
 }
 
+/// Ostatnia prawdziwa odpowiedź na zapytanie o deskryptor wg rozmiaru (tylko `GPU_ICD_DIAG_FAKE_DESC=2`).
+static LAST_IMG_DESC: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, Vec<u8>>>> = std::sync::LazyLock::new(Default::default);
+
 fn desc_cache_store(key: Vec<u8>, value: Vec<u8>) {
+    if value.len() <= 16 && std::env::var_os("GPU_ICD_DIAG_FAKE_DESC").is_some() {
+        LAST_IMG_DESC.lock().unwrap_or_else(|e| e.into_inner()).insert(value.len(), value.clone());
+    }
     let mut g = DESC_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Default::default);
     if m.len() >= DESC_CACHE_MAX_ENTRIES {
@@ -3163,6 +3169,18 @@ pub(crate) unsafe fn exec_begin(st: &mut InstState, op: u16, slots: &mut [u64], 
         if *FAKE.get_or_init(|| std::env::var("GPU_ICD_DIAG_FAKE_DESC").is_ok_and(|v| v == "1")) {
             std::ptr::write_bytes(slots[3] as *mut u8, 0, slots[2] as usize);
             return Step::Done(0);
+        }
+        // `=2`: górna granica schematu tokenów — deskryptor OBRAZU (typ 0..3) bez pytania serwera dostaje ostatnią PRAWDZIWĄ odpowiedź tego rozmiaru (poprawny indeks dla GPU,
+        // ale zły obraz), więc nie ma obiegu sieciowego, a GPU nie dostaje zer.
+        static FAKE2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FAKE2.get_or_init(|| std::env::var("GPU_ICD_DIAG_FAKE_DESC").is_ok_and(|v| v == "2")) && slots[1] != 0 {
+            let ty = std::ptr::read_unaligned((slots[1] as *const u8).add(16) as *const u32);
+            if ty <= 3 {
+                if let Some(v) = LAST_IMG_DESC.lock().unwrap_or_else(|e| e.into_inner()).get(&(slots[2] as usize)) {
+                    std::ptr::copy_nonoverlapping(v.as_ptr(), slots[3] as *mut u8, v.len());
+                    return Step::Done(0);
+                }
+            }
         }
     }
     // Aktualizacja deskryptorów szablonem: dane zawierają uchwyty, więc rozwijamy ją do zwykłego vkUpdateDescriptorSets.
