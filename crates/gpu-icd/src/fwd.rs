@@ -39,6 +39,13 @@ fn batch_flush() -> usize {
 const DESC_CACHE_MAX_BYTES: u64 = 1024;
 const DESC_CACHE_MAX_ENTRIES: usize = 200_000;
 const MEM_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Rozmiar kawałka zapisu pamięci (kompresja jednego zadania): domyślnie `MEM_CHUNK`; `GPU_ICD_WRITE_CHUNK_KB` (64..4096) skraca najdłuższe nieprzerywalne zadanie kompresji,
+/// za którym czeka w kolejce wysyłki każde zapytanie (średnio 1,9 ms w Cyberpunku).
+fn write_chunk() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("GPU_ICD_WRITE_CHUNK_KB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|k| (64..=4096).contains(k)).map_or(MEM_CHUNK, |k| k * 1024))
+}
 const DISPATCHABLE: &[&str] = &["VkInstance", "VkPhysicalDevice", "VkDevice", "VkQueue", "VkCommandBuffer"];
 
 /// Obiekt dyspozycyjny ICD (urządzenie, kolejka, bufor poleceń): wskaźnik loadera i identyfikator protokołu.
@@ -564,7 +571,7 @@ impl InstState {
         self.stats.memw_bytes += data.len() as u64;
         let mut chunk_start = 0usize;
         while chunk_start < data.len() {
-            let chunk_end = (chunk_start + MEM_CHUNK.min(MAX_BATCH)).min(data.len());
+            let chunk_end = (chunk_start + write_chunk().min(MAX_BATCH)).min(data.len());
             let base = offset + chunk_start;
             let Some(s) = self.mems.get_mut(&memory) else { return true };
             let Some(prev) = s.prev.as_mut() else { return false };
@@ -671,8 +678,9 @@ impl InstState {
 
     fn send_mem(&mut self, memory: u64, offset: u64, data: &[u8]) {
         self.note_mem_send(memory, offset, data);
-        for (i, chunk) in data.chunks(MEM_CHUNK.min(MAX_BATCH)).enumerate() {
-            let at = offset + (i * MEM_CHUNK) as u64;
+        let step = write_chunk().min(MAX_BATCH);
+        for (i, chunk) in data.chunks(step).enumerate() {
+            let at = offset + (i * step) as u64;
             // Kompresję LZ4, CRC i kodowanie ramki robi wątek nadawczy (poza blokadą instancji); tu tylko kopia bajtów.
             if self.client.send_mem(memory, at, chunk.to_vec()).is_err() {
                 self.lose();
@@ -2463,6 +2471,7 @@ fn periodic_stats(stats: &Stats) {
         }
         let (n, q, r) = crate::link::wait_split();
         eprintln!("[gpu-icd] odświeżenia pamięci wg pamięci (GPU zapisało): {}", refresh_by_mem_report());
+        eprintln!("[gpu-icd] wątek wysyłki: czekanie na kompresję {} ms, zapis do gniazda {} ms", crate::link::SEND_JOB_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000, crate::link::SEND_WRITE_NS.load(std::sync::atomic::Ordering::Relaxed) / 1_000_000);
         eprintln!("[gpu-icd] czas CPU wątków procesu (s, wg nazwy): {}", thread_cpu_report());
         let (ad, am, asx) = xfer_audit_stats();
         if xorstat_enabled() {

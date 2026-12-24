@@ -367,6 +367,10 @@ fn marks_replied(ticket: u64) {
     }
 }
 
+/// Czas (ns) wątku wysyłki: czekanie na gotowe zadanie kompresji (`Job::wait`) i zapis do gniazda; pokazuje, czy kolejka stoi na kompresji czy na łączu.
+pub static SEND_JOB_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SEND_WRITE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Średnie z `Mark`: (liczba, kolejka+zapis w µs, zapis→odpowiedź w µs).
 pub fn wait_split() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -848,12 +852,20 @@ impl Link {
                         stamp = Some((ticket, t0));
                         b
                     }
-                    Item::Job(j) => match j.wait() {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    },
+                    Item::Job(j) => {
+                        let t = std::time::Instant::now();
+                        let r = j.wait();
+                        SEND_JOB_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        match r {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        }
+                    }
                 };
-                if writer.write_all(&buf).is_err() {
+                let t_w = std::time::Instant::now();
+                let wrote = writer.write_all(&buf);
+                SEND_WRITE_NS.fetch_add(t_w.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                if wrote.is_err() {
                     // Zerwane połączenie: producenci i oczekujący na odpowiedzi dostają błąd zamiast czekać w nieskończoność.
                     o.q.lock().unwrap_or_else(|e| e.into_inner()).broken = true;
                     o.space.notify_all();
