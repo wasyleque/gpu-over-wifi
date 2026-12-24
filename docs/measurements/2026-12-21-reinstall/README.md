@@ -191,3 +191,12 @@ Agy (`agy-gap.md`) zaproponował ranking; trzy pierwsze testy wykonane istnieją
 
 Wniosek: hipotezy #1 (seryjne czekanie na fence'y/leniwe pobrania) i #3 (planista) obalone pomiarem; plateau 34 FPS nie jest artefaktem tunera. Zostają #2 (błędy stron UFFD_WP, 23× więcej niż natywnie) i #4 (ścieżka wideo; 720p vs 1080p nie zmienia FPS, więc mało prawdopodobna).
 Uwaga: w trakcie pulpit klienta restartował się samoczynnie (lawina PCIe AER z karty Realtek 04:00.0, ślad w journalu bootu -1); po ustabilizowaniu testy powtórzono.
+
+### Profil przełączeń kontekstu (Cyberpunk, 8 s, `perf record -e context-switches -g`, bez roota)
+
+Skrypt `perfoff.sh` na pulpicie (zdarzenie programowe zamiast tracepointów; `perf_event_paranoid=-1`). 179 tys. przełączeń / 8 s (~22 tys./s).
+- GameThread 18,5% przełączeń (~100 na klatkę): `__futex_wait` 7,5% (czekanie wine na inne wątki), `schedule_hrtimeout_range` 3,4% (sen z limitem czasu).
+- `vkd3d_queue`/`vkd3d_fence`: `futex_wait` (część w `gpu_icd::fwd::lock_state`, 0,8%/0,8%), `anon_pipe_read` — czekanie na odpowiedź ICD.
+- **Zero** przełączeń w `handle_userfault`, `rwsem_*`, `down_read`, `mmap_lock`, `do_user_addr_fault`. Hipoteza agy #2 (wątki gry śpią na blokadzie pamięci przez UFFD_WP/MADV_DONTNEED) **obalona**.
+- Błędy stron (`page-faults`, 218 tys./8 s ≈ 27 tys./s) w >95% w `redDispatcher*` pod jednym adresem w kodzie gry (0x143ac9373), nie w ICD.
+- Statystyki ICD: obiegi po sieci/46 s: WaitSemaphores 302 tys., GetDescriptorEXT 41,7 tys., reszta <4 tys.; blokujące wątki `vkd3d_fence` ~11–14 ms/oczekiwanie.
