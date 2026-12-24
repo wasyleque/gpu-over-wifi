@@ -73,6 +73,25 @@ impl DispObj {
         p.len() >= LOCAL_FLUSH_BYTES
     }
 
+    /// Dopisuje zebrane polecenia do `dst` (kolejność zachowana) i czyści bufor, zostawiając jego pojemność (bez ponownego rosnącego alokowania przy każdym `End`).
+    fn drain_into(&self, dst: &mut Vec<u8>) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        dst.extend_from_slice(&p);
+        p.clear();
+        if p.capacity() > 2 * LOCAL_FLUSH_BYTES {
+            *p = Vec::new();
+        }
+    }
+
+    /// Porzuca zebrane polecenia, zostawiając pojemność bufora.
+    fn reset(&self) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.clear();
+        if p.capacity() > 2 * LOCAL_FLUSH_BYTES {
+            *p = Vec::new();
+        }
+    }
+
     /// Wydaje zebrane polecenia (kolejność zachowana) i czyści bufor.
     fn take(&self) -> Vec<u8> {
         std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
@@ -502,7 +521,9 @@ impl InstState {
         if self.batch.is_empty() {
             return;
         }
-        let data = std::mem::take(&mut self.batch);
+        // Następna partia ma od razu pojemność poprzedniej (bez wielokrotnego podwajania i kopiowania przy każdym wzroście).
+        let next = Vec::with_capacity(self.batch.len().min(4 << 20));
+        let data = std::mem::replace(&mut self.batch, next);
         self.stats.cmd_bytes += data.len() as u64;
         self.stats.cmd_batches += 1;
         let t = std::time::Instant::now();
@@ -1866,6 +1887,10 @@ fn fill_slots(params: &[gpu_proto::meta::MemberMeta], ints: &[u64; 14], floats: 
     }
 }
 
+thread_local! {
+    static ENC_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 // Czas i liczba kodowań w szybkiej ścieżce `vkCmd*` (tylko przy `GPU_ICD_STATS=periodic`; zegar kosztuje, więc liczby są górną granicą).
 static FAST_ENC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FAST_ENC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1906,11 +1931,12 @@ unsafe fn fast_record(op: u16, cmd: &gpu_proto::meta::CommandMeta, ints: &[u64; 
         _ => {}
     }
     let t_enc = flags().periodic.then(std::time::Instant::now);
-    let mut e = Encoder::new();
+    // Bufor kodowania wątku używany ponownie (bez `Encoder::new()` i alokacji przy każdym z dziesiątek milionów poleceń).
+    let mut e = Encoder::from_vec(ENC_BUF.with(|b| std::mem::take(&mut *b.borrow_mut())));
     if encode_command(op, slots.as_ptr() as *const u8, &mut e, &IcdCtx).is_err() {
+        ENC_BUF.with(|b| *b.borrow_mut() = e.finish());
         return false; // błąd zgłosi zwykła ścieżka (z komunikatem w logu)
     }
-    let bytes = e.finish();
     if let Some(t) = t_enc {
         FAST_ENC_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         FAST_ENC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1918,25 +1944,26 @@ unsafe fn fast_record(op: u16, cmd: &gpu_proto::meta::CommandMeta, ints: &[u64; 
     // Pierwszy parametr każdego `vkCmd*` to bufor poleceń: wskaźnik na nasz `DispObj`.
     let cb = slots[0] as *const DispObj;
     if cb.is_null() {
+        ENC_BUF.with(|b| *b.borrow_mut() = e.finish());
         return false;
     }
     // Nowe nagrywanie albo reset: zaległości z przerwanego nagrywania (np. po `vkResetCommandPool`) są śmieciami i nie mogą wyprzedzić `Begin`.
     if matches!(cmd.name, "vkBeginCommandBuffer" | "vkResetCommandBuffer") {
-        drop((*cb).take());
+        (*cb).reset();
     }
     note_cb_write(op, cmd.name, slots[0], &slots);
     // SAFETY: uchwyt bufora poleceń to wskaźnik na obiekt ICD żyjący do `vkFreeCommandBuffers`/zniszczenia puli.
-    if (*cb).push(&bytes) {
-        let data = (*cb).take();
+    if (*cb).push(e.as_slice()) {
         if let Some(inst) = instance_of("VkCommandBuffer", slots[0]).or_else(state) {
             let mut st = lock_state(inst);
-            st.batch.extend_from_slice(&data);
+            (*cb).drain_into(&mut st.batch);
             st.stats.commands += 1;
             if st.batch.len() > batch_flush() {
                 st.flush();
             }
         }
     }
+    ENC_BUF.with(|b| *b.borrow_mut() = e.finish());
     FAST_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
 }
@@ -1949,10 +1976,7 @@ unsafe fn drain_cb(st: &mut InstState, cb: u64) {
     if cb == 0 {
         return;
     }
-    let data = (*(cb as *const DispObj)).take();
-    if !data.is_empty() {
-        st.batch.extend_from_slice(&data);
-    }
+    (*(cb as *const DispObj)).drain_into(&mut st.batch);
 }
 
 /// Blokada stanu instancji.

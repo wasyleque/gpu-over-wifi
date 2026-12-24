@@ -24,6 +24,14 @@ impl Encoder {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Koduje do istniejącego bufora (czyszczonego, z zachowaniem pojemności): bez alokacji przy każdym poleceniu.
+    pub fn from_vec(mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        Self { buf }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             buf: Vec::with_capacity(capacity),
